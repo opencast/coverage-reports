@@ -1,0 +1,700 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../../jacoco-resources/report.gif" type="image/gif"/><title>SeriesServiceRemoteImpl.java</title><link rel="stylesheet" href="../../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../../index.html" class="el_report">Opencast :: jacoco-reports</a> &gt; <a href="../index.html" class="el_bundle">opencast-series-service-remote</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.series.remote</a> &gt; <span class="el_source">SeriesServiceRemoteImpl.java</span></div><h1>SeriesServiceRemoteImpl.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.series.remote;
+
+import static java.lang.String.format;
+import static javax.servlet.http.HttpServletResponse.SC_OK;
+import static javax.ws.rs.core.Response.Status.INTERNAL_SERVER_ERROR;
+import static javax.ws.rs.core.Response.Status.NOT_FOUND;
+import static org.apache.commons.lang3.StringUtils.isBlank;
+import static org.apache.hc.core5.http.HttpStatus.SC_BAD_REQUEST;
+import static org.apache.hc.core5.http.HttpStatus.SC_CREATED;
+import static org.apache.hc.core5.http.HttpStatus.SC_INTERNAL_SERVER_ERROR;
+import static org.apache.hc.core5.http.HttpStatus.SC_NOT_FOUND;
+import static org.apache.hc.core5.http.HttpStatus.SC_NO_CONTENT;
+import static org.apache.hc.core5.http.HttpStatus.SC_UNAUTHORIZED;
+
+import org.opencastproject.metadata.dublincore.DublinCore;
+import org.opencastproject.metadata.dublincore.DublinCoreCatalog;
+import org.opencastproject.metadata.dublincore.DublinCores;
+import org.opencastproject.security.api.AccessControlList;
+import org.opencastproject.security.api.AccessControlParser;
+import org.opencastproject.security.api.TrustedHttpClient;
+import org.opencastproject.security.api.UnauthorizedException;
+import org.opencastproject.series.api.Series;
+import org.opencastproject.series.api.SeriesException;
+import org.opencastproject.series.api.SeriesService;
+import org.opencastproject.serviceregistry.api.RemoteBase;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.util.GsonUtil;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.util.doc.rest.RestService;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.reflect.TypeToken;
+
+import org.apache.commons.io.IOUtils;
+import org.apache.hc.client5.http.classic.methods.HttpDelete;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.classic.methods.HttpPost;
+import org.apache.hc.client5.http.classic.methods.HttpPut;
+import org.apache.hc.client5.http.entity.UrlEncodedFormEntity;
+import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.ContentType;
+import org.apache.hc.core5.http.NameValuePair;
+import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
+import org.apache.hc.core5.http.message.BasicNameValuePair;
+import org.apache.hc.core5.net.WWWFormCodec;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.jaxrs.whiteboard.propertytypes.JaxrsResource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.io.StringWriter;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+
+import javax.ws.rs.GET;
+import javax.ws.rs.Path;
+import javax.ws.rs.PathParam;
+import javax.ws.rs.Produces;
+import javax.ws.rs.WebApplicationException;
+import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
+
+/**
+ * A proxy to a remote series service.
+ */
+@Path(&quot;/series&quot;)
+@RestService(
+    name = &quot;seriesservice&quot;,
+    title = &quot;Series Service Remote&quot;,
+    abstractText = &quot;This service creates, edits and retrieves and helps managing series.&quot;,
+    notes = {
+        &quot;All paths above are relative to the REST endpoint base (something like http://your.server/files)&quot;,
+        &quot;If the service is down or not working it will return a status 503, this means the the &quot;
+            + &quot;underlying service is not working and is either restarting or has failed&quot;,
+        &quot;A status code 500 means a general failure has occurred which is not recoverable and was &quot;
+            + &quot;not anticipated. In other words, there is a bug! You should file an error report &quot;
+            + &quot;with your server logs from the time when the error occurred: &quot;
+            + &quot;&lt;a href=\&quot;https://github.com/opencast/opencast/issues\&quot;&gt;Opencast Issue Tracker&lt;/a&gt;&quot;
+    }
+)
+@Component(
+    property = {
+        &quot;service.description=Series Remote Service Proxy&quot;,
+        &quot;opencast.service.type=org.opencastproject.series&quot;,
+        &quot;opencast.service.publish=false&quot;
+    },
+    immediate = true,
+    service = { SeriesService.class, SeriesServiceRemoteImpl.class }
+)
+@JaxrsResource
+public class SeriesServiceRemoteImpl extends RemoteBase implements SeriesService {
+
+<span class="nc" id="L127">  private static final Logger logger = LoggerFactory.getLogger(SeriesServiceRemoteImpl.class);</span>
+
+
+<span class="nc" id="L130">  private static final Gson gson = new Gson();</span>
+<span class="nc" id="L131">  private static final Type seriesListType = new TypeToken&lt;ArrayList&lt;Series&gt;&gt;() { }.getType();</span>
+
+  public SeriesServiceRemoteImpl() {
+<span class="nc" id="L134">    super(JOB_TYPE);</span>
+<span class="nc" id="L135">  }</span>
+
+  /**
+   * Sets the trusted http client
+   *
+   * @param client
+   */
+  @Override
+  @Reference
+  public void setTrustedHttpClient(TrustedHttpClient client) {
+<span class="nc" id="L145">    super.setTrustedHttpClient(client);</span>
+<span class="nc" id="L146">  }</span>
+
+  /**
+   * Sets the remote service manager.
+   *
+   * @param remoteServiceManager
+   */
+  @Override
+  @Reference
+  public void setRemoteServiceManager(ServiceRegistry remoteServiceManager) {
+<span class="nc" id="L156">    super.setRemoteServiceManager(remoteServiceManager);</span>
+<span class="nc" id="L157">  }</span>
+
+  @Override
+  public DublinCoreCatalog updateSeries(DublinCoreCatalog dc) throws SeriesException, UnauthorizedException {
+<span class="nc" id="L161">    String seriesId = dc.getFirst(DublinCore.PROPERTY_IDENTIFIER);</span>
+
+<span class="nc" id="L163">    HttpPost post = new HttpPost(&quot;/&quot;);</span>
+    try {
+<span class="nc" id="L165">      List&lt;BasicNameValuePair&gt; params = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L166">      params.add(new BasicNameValuePair(&quot;series&quot;, dc.toXmlString()));</span>
+<span class="nc" id="L167">      post.setEntity(new UrlEncodedFormEntity(params, StandardCharsets.UTF_8));</span>
+<span class="nc" id="L168">    } catch (Exception e) {</span>
+<span class="nc" id="L169">      throw new SeriesException(&quot;Unable to assemble a remote series request for updating series &quot; + seriesId, e);</span>
+<span class="nc" id="L170">    }</span>
+
+<span class="nc" id="L172">    ClassicHttpResponse response = getResponse(post, SC_NO_CONTENT, SC_CREATED, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L174" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L175">        int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L176" title="All 2 branches missed.">        if (SC_NO_CONTENT == statusCode) {</span>
+<span class="nc" id="L177">          logger.info(&quot;Successfully updated series {} in the series service&quot;, seriesId);</span>
+<span class="nc" id="L178">          return null;</span>
+<span class="nc bnc" id="L179" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == statusCode) {</span>
+<span class="nc" id="L180">          throw new UnauthorizedException(&quot;Not authorized to update series &quot; + seriesId);</span>
+<span class="nc bnc" id="L181" title="All 2 branches missed.">        } else if (SC_CREATED == statusCode) {</span>
+<span class="nc" id="L182">          DublinCoreCatalog catalogImpl = DublinCores.read(response.getEntity().getContent());</span>
+<span class="nc" id="L183">          logger.info(&quot;Successfully created series {} in the series service&quot;, seriesId);</span>
+<span class="nc" id="L184">          return catalogImpl;</span>
+        }
+      }
+<span class="nc" id="L187">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L188">      throw e;</span>
+<span class="nc" id="L189">    } catch (Exception e) {</span>
+<span class="nc" id="L190">      throw new SeriesException(&quot;Unable to update series &quot; + seriesId + &quot; using the remote series services: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L192">      closeConnection(response);</span>
+    }
+<span class="nc" id="L194">    throw new SeriesException(&quot;Unable to update series &quot; + seriesId + &quot; using the remote series services&quot;);</span>
+  }
+
+  @Override
+  public boolean updateAccessControl(String seriesID, AccessControlList accessControl)
+          throws NotFoundException, SeriesException, UnauthorizedException {
+<span class="nc" id="L200">    return updateAccessControl(seriesID, accessControl, false);</span>
+  }
+
+  @Override
+  public boolean updateAccessControl(String seriesID, AccessControlList accessControl, boolean overrideEpisodeAcl)
+          throws NotFoundException, SeriesException, UnauthorizedException {
+<span class="nc" id="L206">    HttpPost post = new HttpPost(seriesID + &quot;/accesscontrol&quot;);</span>
+    try {
+<span class="nc" id="L208">      List&lt;BasicNameValuePair&gt; params = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L209">      params.add(new BasicNameValuePair(&quot;seriesID&quot;, seriesID));</span>
+<span class="nc" id="L210">      params.add(new BasicNameValuePair(&quot;acl&quot;, AccessControlParser.toXml(accessControl)));</span>
+<span class="nc" id="L211">      params.add(new BasicNameValuePair(&quot;overrideEpisodeAcl&quot;, Boolean.toString(overrideEpisodeAcl)));</span>
+<span class="nc" id="L212">      post.setEntity(new UrlEncodedFormEntity(params,  StandardCharsets.UTF_8));</span>
+<span class="nc" id="L213">    } catch (Exception e) {</span>
+<span class="nc" id="L214">      throw new SeriesException(&quot;Unable to assemble a remote series request for updating an ACL &quot; + accessControl, e);</span>
+<span class="nc" id="L215">    }</span>
+
+<span class="nc" id="L217">    ClassicHttpResponse response = getResponse(post, SC_NO_CONTENT, SC_CREATED, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L219" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L220">        int status = response.getCode();</span>
+<span class="nc bnc" id="L221" title="All 2 branches missed.">        if (SC_NOT_FOUND == status) {</span>
+<span class="nc" id="L222">          throw new NotFoundException(&quot;Series not found: &quot; + seriesID);</span>
+<span class="nc bnc" id="L223" title="All 2 branches missed.">        } else if (SC_NO_CONTENT == status) {</span>
+<span class="nc" id="L224">          logger.info(&quot;Successfully updated ACL of {} to the series service&quot;, seriesID);</span>
+<span class="nc" id="L225">          return true;</span>
+<span class="nc bnc" id="L226" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == status) {</span>
+<span class="nc" id="L227">          throw new UnauthorizedException(&quot;Not authorized to update series ACL of &quot; + seriesID);</span>
+<span class="nc bnc" id="L228" title="All 2 branches missed.">        } else if (SC_CREATED == status) {</span>
+<span class="nc" id="L229">          logger.info(&quot;Successfully created ACL of {} to the series service&quot;, seriesID);</span>
+<span class="nc" id="L230">          return false;</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L234">      closeConnection(response);</span>
+    }
+<span class="nc" id="L236">    throw new SeriesException(&quot;Unable to update series ACL &quot; + accessControl + &quot; using the remote series services&quot;);</span>
+  }
+
+  @Override
+  public void deleteSeries(String seriesID) throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L241">    HttpDelete del = new HttpDelete(seriesID);</span>
+<span class="nc" id="L242">    ClassicHttpResponse response = getResponse(del, SC_OK, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L244" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L245">        int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L246" title="All 2 branches missed.">        if (SC_NOT_FOUND == statusCode) {</span>
+<span class="nc" id="L247">          throw new NotFoundException(&quot;Series not found: &quot; + seriesID);</span>
+<span class="nc bnc" id="L248" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == statusCode) {</span>
+<span class="nc" id="L249">          throw new UnauthorizedException(&quot;Not authorized to delete series &quot; + seriesID);</span>
+<span class="nc bnc" id="L250" title="All 2 branches missed.">        } else if (SC_OK == statusCode) {</span>
+<span class="nc" id="L251">          logger.info(&quot;Successfully deleted {} from the remote series index&quot;, seriesID);</span>
+<span class="nc" id="L252">          return;</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L256">      closeConnection(response);</span>
+    }
+<span class="nc" id="L258">    throw new SeriesException(&quot;Unable to remove &quot; + seriesID + &quot; from a remote series index&quot;);</span>
+  }
+
+  @GET
+  @Produces(MediaType.APPLICATION_JSON)
+  @Path(&quot;{seriesID:.+}.json&quot;)
+  public Response getSeriesJSON(@PathParam(&quot;seriesID&quot;) String seriesID) throws UnauthorizedException {
+<span class="nc" id="L265">    logger.debug(&quot;Series Lookup: {}&quot;, seriesID);</span>
+    try {
+<span class="nc" id="L267">      DublinCoreCatalog dc = getSeries(seriesID);</span>
+<span class="nc" id="L268">      return Response.ok(dc.toJson()).build();</span>
+<span class="nc" id="L269">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L270">      return Response.status(NOT_FOUND).build();</span>
+<span class="nc" id="L271">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L272">      throw e;</span>
+<span class="nc" id="L273">    } catch (Exception e) {</span>
+<span class="nc" id="L274">      logger.error(&quot;Could not retrieve series: {}&quot;, e.getMessage());</span>
+<span class="nc" id="L275">      throw new WebApplicationException(INTERNAL_SERVER_ERROR);</span>
+    }
+  }
+
+  @GET
+  @Produces(MediaType.APPLICATION_JSON)
+  @Path(&quot;/{seriesID:.+}/acl.json&quot;)
+  public Response getSeriesAccessControlListJson(@PathParam(&quot;seriesID&quot;) String seriesID) {
+<span class="nc" id="L283">    logger.debug(&quot;Series ACL lookup: {}&quot;, seriesID);</span>
+    try {
+<span class="nc" id="L285">      AccessControlList acl = getSeriesAccessControl(seriesID);</span>
+<span class="nc" id="L286">      return Response.ok(acl).build();</span>
+<span class="nc" id="L287">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L288">      return Response.status(NOT_FOUND).build();</span>
+<span class="nc" id="L289">    } catch (SeriesException e) {</span>
+<span class="nc" id="L290">      logger.error(&quot;Could not retrieve series ACL: {}&quot;, e.getMessage());</span>
+<span class="nc" id="L291">      throw new WebApplicationException(INTERNAL_SERVER_ERROR);</span>
+    }
+  }
+
+  @Override
+  public DublinCoreCatalog getSeries(String seriesID) throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L297">    HttpGet get = new HttpGet(seriesID + &quot;.xml&quot;);</span>
+<span class="nc" id="L298">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L300" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc bnc" id="L301" title="All 2 branches missed.">        if (SC_NOT_FOUND == response.getCode()) {</span>
+<span class="nc" id="L302">          throw new NotFoundException(&quot;Series &quot; + seriesID + &quot; not found in remote series index!&quot;);</span>
+<span class="nc bnc" id="L303" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == response.getCode()) {</span>
+<span class="nc" id="L304">          throw new UnauthorizedException(&quot;Not authorized to get series &quot; + seriesID);</span>
+        } else {
+<span class="nc" id="L306">          DublinCoreCatalog dublinCoreCatalog = DublinCores.read(response.getEntity().getContent());</span>
+<span class="nc" id="L307">          logger.debug(&quot;Successfully received series {} from the remote series index&quot;, seriesID);</span>
+<span class="nc" id="L308">          return dublinCoreCatalog;</span>
+        }
+      }
+<span class="nc" id="L311">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L312">      throw e;</span>
+<span class="nc" id="L313">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L314">      throw e;</span>
+<span class="nc" id="L315">    } catch (Exception e) {</span>
+<span class="nc" id="L316">      throw new SeriesException(&quot;Unable to parse series from remote series index: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L318">      closeConnection(response);</span>
+    }
+<span class="nc" id="L320">    throw new SeriesException(&quot;Unable to get series from remote series index&quot;);</span>
+  }
+
+  @Override
+  public List&lt;Series&gt; getAllForAdministrativeRead(Date from, Optional&lt;Date&gt; to, int limit)
+          throws SeriesException, UnauthorizedException {
+    // Assemble URL
+<span class="nc" id="L327">    StringBuilder url = new StringBuilder();</span>
+<span class="nc" id="L328">    url.append(&quot;/allInRangeAdministrative.json?&quot;);</span>
+
+<span class="nc" id="L330">    List&lt;NameValuePair&gt; queryParams = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L331">    queryParams.add(new BasicNameValuePair(&quot;from&quot;, Long.toString(from.getTime())));</span>
+<span class="nc" id="L332">    queryParams.add(new BasicNameValuePair(&quot;limit&quot;, Integer.toString(limit)));</span>
+<span class="nc bnc" id="L333" title="All 2 branches missed.">    if (to.isPresent()) {</span>
+<span class="nc" id="L334">      queryParams.add(new BasicNameValuePair(&quot;to&quot;, Long.toString(to.get().getTime())));</span>
+    }
+<span class="nc" id="L336">    url.append(WWWFormCodec.format(queryParams, StandardCharsets.UTF_8));</span>
+<span class="nc" id="L337">    HttpGet get = new HttpGet(url.toString());</span>
+
+    // Send HTTP request
+<span class="nc" id="L340">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_BAD_REQUEST, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L342" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L343">        throw new SeriesException(&quot;Unable to get series from remote series index&quot;);</span>
+      }
+
+<span class="nc bnc" id="L346" title="All 2 branches missed.">      if (response.getCode() == SC_BAD_REQUEST) {</span>
+<span class="nc" id="L347">        throw new SeriesException(&quot;internal server error when fetching /allInRangeAdministrative.json&quot;);</span>
+<span class="nc bnc" id="L348" title="All 2 branches missed.">      } else if (response.getCode() == SC_UNAUTHORIZED) {</span>
+<span class="nc" id="L349">        throw new UnauthorizedException(&quot;got UNAUTHORIZED when fetching /allInRangeAdministrative.json&quot;);</span>
+      } else {
+        // Retrieve and deserialize data
+<span class="nc" id="L352">        Reader reader = new InputStreamReader(response.getEntity().getContent(), &quot;UTF-8&quot;);</span>
+<span class="nc" id="L353">        return gson.fromJson(reader, seriesListType);</span>
+      }
+<span class="nc" id="L355">    } catch (IOException e) {</span>
+<span class="nc" id="L356">      throw new SeriesException(&quot;failed to reader response body of /allInRangeAdministrative.json&quot;, e);</span>
+    } finally {
+<span class="nc" id="L358">      closeConnection(response);</span>
+    }
+  }
+
+  @Override
+  public AccessControlList getSeriesAccessControl(String seriesID) throws NotFoundException, SeriesException {
+<span class="nc" id="L364">    HttpGet get = new HttpGet(seriesID + &quot;/acl.xml&quot;);</span>
+<span class="nc" id="L365">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND);</span>
+    try {
+<span class="nc bnc" id="L367" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc bnc" id="L368" title="All 2 branches missed.">        if (SC_NOT_FOUND == response.getCode()) {</span>
+<span class="nc" id="L369">          throw new NotFoundException(&quot;Series ACL &quot; + seriesID + &quot; not found on remote series index!&quot;);</span>
+        } else {
+<span class="nc" id="L371">          AccessControlList acl = AccessControlParser.parseAcl(response.getEntity().getContent());</span>
+<span class="nc" id="L372">          logger.info(&quot;Successfully get series ACL {} from the remote series index&quot;, seriesID);</span>
+<span class="nc" id="L373">          return acl;</span>
+        }
+      }
+<span class="nc" id="L376">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L377">      throw e;</span>
+<span class="nc" id="L378">    } catch (Exception e) {</span>
+<span class="nc" id="L379">      throw new SeriesException(&quot;Unable to parse series ACL form remote series index: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L381">      closeConnection(response);</span>
+    }
+<span class="nc" id="L383">    throw new SeriesException(&quot;Unable to get series ACL from remote series index&quot;);</span>
+  }
+
+  @Override
+  public int getSeriesCount() throws SeriesException {
+<span class="nc" id="L388">    HttpGet get = new HttpGet(&quot;/count&quot;);</span>
+<span class="nc" id="L389">    ClassicHttpResponse response = getResponse(get);</span>
+    try {
+<span class="nc bnc" id="L391" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L392">        int count = Integer.parseInt(IOUtils.toString(response.getEntity().getContent(), StandardCharsets.UTF_8));</span>
+<span class="nc" id="L393">        logger.info(&quot;Successfully get series dublin core catalog list from the remote series index&quot;);</span>
+<span class="nc" id="L394">        return count;</span>
+      }
+<span class="nc" id="L396">    } catch (Exception e) {</span>
+<span class="nc" id="L397">      throw new SeriesException(&quot;Unable to count series from remote series index: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L399">      closeConnection(response);</span>
+    }
+<span class="nc" id="L401">    throw new SeriesException(&quot;Unable to count series from remote series index&quot;);</span>
+  }
+
+  @Override
+  public Map&lt;String, String&gt; getSeriesProperties(String seriesID)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L407">    HttpGet get = new HttpGet(seriesID + &quot;/properties.json&quot;);</span>
+<span class="nc" id="L408">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L410" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc bnc" id="L411" title="All 2 branches missed.">        if (SC_NOT_FOUND == response.getCode()) {</span>
+<span class="nc" id="L412">          throw new NotFoundException(&quot;Series &quot; + seriesID + &quot; not found in remote series index!&quot;);</span>
+<span class="nc bnc" id="L413" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == response.getCode()) {</span>
+<span class="nc" id="L414">          throw new UnauthorizedException(&quot;Not authorized to get series &quot; + seriesID);</span>
+        } else {
+<span class="nc" id="L416">          logger.debug(&quot;Successfully received series {} properties from the remote series index&quot;, seriesID);</span>
+<span class="nc" id="L417">          StringWriter writer = new StringWriter();</span>
+<span class="nc" id="L418">          IOUtils.copy(response.getEntity().getContent(), writer, StandardCharsets.UTF_8);</span>
+<span class="nc" id="L419">          JsonArray jsonProperties = GsonUtil.parse(writer.toString()).getAsJsonArray();</span>
+<span class="nc" id="L420">          Map&lt;String, String&gt; properties = new TreeMap&lt;&gt;();</span>
+<span class="nc bnc" id="L421" title="All 2 branches missed.">          for (JsonElement element : jsonProperties) {</span>
+<span class="nc bnc" id="L422" title="All 2 branches missed.">            for (Map.Entry&lt;String, JsonElement&gt; property : element.getAsJsonObject().entrySet()) {</span>
+<span class="nc" id="L423">              properties.put(property.getKey(), GsonUtil.asText(property.getValue()));</span>
+<span class="nc" id="L424">            }</span>
+<span class="nc" id="L425">          }</span>
+<span class="nc" id="L426">          return properties;</span>
+        }
+      }
+<span class="nc" id="L429">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L430">      throw e;</span>
+<span class="nc" id="L431">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L432">      throw e;</span>
+<span class="nc" id="L433">    } catch (Exception e) {</span>
+<span class="nc" id="L434">      throw new SeriesException(&quot;Unable to parse series properties from remote series index: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L436">      closeConnection(response);</span>
+    }
+<span class="nc" id="L438">    throw new SeriesException(&quot;Unable to get series from remote series index&quot;);</span>
+  }
+
+  @Override
+  public String getSeriesProperty(String seriesID, String propertyName)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L444">    HttpGet get = new HttpGet(seriesID + &quot;/property/&quot; + propertyName + &quot;.json&quot;);</span>
+<span class="nc" id="L445">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L447" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc bnc" id="L448" title="All 2 branches missed.">        if (SC_NOT_FOUND == response.getCode()) {</span>
+<span class="nc" id="L449">          throw new NotFoundException(&quot;Series &quot; + seriesID + &quot; not found in remote series index!&quot;);</span>
+<span class="nc bnc" id="L450" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == response.getCode()) {</span>
+<span class="nc" id="L451">          throw new UnauthorizedException(&quot;Not authorized to get series &quot; + seriesID);</span>
+        } else {
+<span class="nc" id="L453">          logger.debug(&quot;Successfully received series {} property {} from the remote series index&quot;, seriesID,</span>
+                  propertyName);
+<span class="nc" id="L455">          StringWriter writer = new StringWriter();</span>
+<span class="nc" id="L456">          IOUtils.copy(response.getEntity().getContent(), writer, StandardCharsets.UTF_8);</span>
+<span class="nc" id="L457">          return writer.toString();</span>
+        }
+      }
+<span class="nc" id="L460">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L461">      throw e;</span>
+<span class="nc" id="L462">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L463">      throw e;</span>
+<span class="nc" id="L464">    } catch (Exception e) {</span>
+<span class="nc" id="L465">      throw new SeriesException(&quot;Unable to parse series from remote series index: &quot; + e);</span>
+    } finally {
+<span class="nc" id="L467">      closeConnection(response);</span>
+    }
+<span class="nc" id="L469">    throw new SeriesException(&quot;Unable to get series from remote series index&quot;);</span>
+  }
+
+  @Override
+  public void updateSeriesProperty(String seriesID, String propertyName, String propertyValue)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L475">    HttpPost post = new HttpPost(&quot;/&quot; + seriesID + &quot;/property&quot;);</span>
+    try {
+<span class="nc" id="L477">      List&lt;BasicNameValuePair&gt; params = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L478">      params.add(new BasicNameValuePair(&quot;name&quot;, propertyName));</span>
+<span class="nc" id="L479">      params.add(new BasicNameValuePair(&quot;value&quot;, propertyValue));</span>
+<span class="nc" id="L480">      post.setEntity(new UrlEncodedFormEntity(params,  StandardCharsets.UTF_8));</span>
+<span class="nc" id="L481">    } catch (Exception e) {</span>
+<span class="nc" id="L482">      throw new SeriesException(&quot;Unable to assemble a remote series request for updating series &quot; + seriesID</span>
+              + &quot; series property &quot; + propertyName + &quot;:&quot; + propertyValue, e);
+<span class="nc" id="L484">    }</span>
+
+<span class="nc" id="L486">    ClassicHttpResponse response = getResponse(post, SC_NO_CONTENT, SC_CREATED, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L488" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L489">        int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L490" title="All 2 branches missed.">        if (SC_NO_CONTENT == statusCode) {</span>
+<span class="nc" id="L491">          logger.info(&quot;Successfully updated series {} with property name {} and value {} in the series service&quot;,</span>
+                  seriesID, propertyName, propertyValue);
+<span class="nc" id="L493">          return;</span>
+<span class="nc bnc" id="L494" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == statusCode) {</span>
+<span class="nc" id="L495">          throw new UnauthorizedException(&quot;Not authorized to update series &quot; + seriesID);</span>
+        }
+      }
+<span class="nc" id="L498">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L499">      throw e;</span>
+<span class="nc" id="L500">    } catch (Exception e) {</span>
+<span class="nc" id="L501">      throw new SeriesException(&quot;Unable to update series &quot; + seriesID + &quot; with property &quot; + propertyName + &quot;:&quot;</span>
+              + propertyValue + &quot; using the remote series services: &quot;, e);
+    } finally {
+<span class="nc" id="L504">      closeConnection(response);</span>
+    }
+<span class="nc" id="L506">    throw new SeriesException(&quot;Unable to update series &quot; + seriesID + &quot; using the remote series services&quot;);</span>
+  }
+
+  @Override
+  public void deleteSeriesProperty(String seriesID, String propertyName)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+<span class="nc" id="L512">    HttpDelete del = new HttpDelete(&quot;/&quot; + seriesID + &quot;/property/&quot; + propertyName);</span>
+<span class="nc" id="L513">    ClassicHttpResponse response = getResponse(del, SC_OK, SC_NOT_FOUND, SC_UNAUTHORIZED);</span>
+    try {
+<span class="nc bnc" id="L515" title="All 2 branches missed.">      if (response != null) {</span>
+<span class="nc" id="L516">        int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L517" title="All 2 branches missed.">        if (SC_NOT_FOUND == statusCode) {</span>
+<span class="nc" id="L518">          throw new NotFoundException(&quot;Series not found: &quot; + seriesID);</span>
+<span class="nc bnc" id="L519" title="All 2 branches missed.">        } else if (SC_UNAUTHORIZED == statusCode) {</span>
+<span class="nc" id="L520">          throw new UnauthorizedException(&quot;Not authorized to delete series &quot; + seriesID);</span>
+<span class="nc bnc" id="L521" title="All 2 branches missed.">        } else if (SC_OK == statusCode) {</span>
+<span class="nc" id="L522">          logger.info(&quot;Successfully deleted {} from the remote series index&quot;, seriesID);</span>
+<span class="nc" id="L523">          return;</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L527">      closeConnection(response);</span>
+    }
+<span class="nc" id="L529">    throw new SeriesException(&quot;Unable to remove &quot; + seriesID + &quot; from a remote series index&quot;);</span>
+  }
+
+  @Override
+  public boolean updateExtendedMetadata(String seriesId, String type, DublinCoreCatalog dc) throws SeriesException {
+<span class="nc" id="L534">    HttpPut put = new HttpPut(&quot;/&quot; + seriesId + &quot;/extendedMetadata/&quot; + type);</span>
+    try {
+<span class="nc" id="L536">      List&lt;BasicNameValuePair&gt; params = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L537">      params.add(new BasicNameValuePair(&quot;dc&quot;, dc.toXmlString()));</span>
+<span class="nc" id="L538">      put.setEntity(new UrlEncodedFormEntity(params, StandardCharsets.UTF_8));</span>
+<span class="nc" id="L539">    } catch (Exception e) {</span>
+<span class="nc" id="L540">      throw new SeriesException(&quot;Unable to assemble a remote series request for updating extended metadata of series &quot;</span>
+              + seriesId, e);
+<span class="nc" id="L542">    }</span>
+
+<span class="nc" id="L544">    ClassicHttpResponse response = getResponse(put, SC_NO_CONTENT, SC_CREATED, SC_INTERNAL_SERVER_ERROR);</span>
+    try {
+<span class="nc bnc" id="L546" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L547">        throw new SeriesException(format(&quot;Error while updating extended metadata catalog of type '%s' for series '%s'&quot;,</span>
+                type, seriesId));
+      } else {
+<span class="nc" id="L550">        final int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L551" title="All 3 branches missed.">        switch (statusCode) {</span>
+          case SC_NO_CONTENT:
+          case SC_CREATED:
+<span class="nc" id="L554">            return true;</span>
+          case SC_INTERNAL_SERVER_ERROR:
+<span class="nc" id="L556">            throw new SeriesException(</span>
+<span class="nc" id="L557">                    format(&quot;Error while updating extended metadata catalog of type '%s' for series '%s'&quot;, type,</span>
+                            seriesId));
+          default:
+<span class="nc" id="L560">            throw new SeriesException(format(&quot;Unexpected status code&quot;, statusCode));</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L564">      closeConnection(response);</span>
+    }
+  }
+
+  @Override
+  public Optional&lt;Map&lt;String, byte[]&gt;&gt; getSeriesElements(String seriesID) throws SeriesException {
+<span class="nc" id="L570">    HttpGet get = new HttpGet(&quot;/&quot; + seriesID + &quot;/elements.json&quot;);</span>
+<span class="nc" id="L571">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND, SC_INTERNAL_SERVER_ERROR);</span>
+
+    try {
+<span class="nc bnc" id="L574" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L575">        throw new SeriesException(format(&quot;Error while retrieving elements from series '%s'&quot;, seriesID));</span>
+      } else {
+<span class="nc" id="L577">        final int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L578" title="All 4 branches missed.">        switch (statusCode) {</span>
+          case SC_OK:
+<span class="nc" id="L580">            JsonArray elementArray = GsonUtil.parse(</span>
+<span class="nc" id="L581">                IOUtils.toString(response.getEntity().getContent(), StandardCharsets.UTF_8)).getAsJsonArray();</span>
+<span class="nc" id="L582">            Map&lt;String, byte[]&gt; elements = new HashMap&lt;&gt;();</span>
+<span class="nc bnc" id="L583" title="All 2 branches missed.">            for (JsonElement element : elementArray) {</span>
+<span class="nc" id="L584">              final String type = element.getAsString();</span>
+<span class="nc" id="L585">              Optional&lt;byte[]&gt; optData = getSeriesElementData(seriesID, type);</span>
+<span class="nc bnc" id="L586" title="All 2 branches missed.">              if (optData.isPresent()) {</span>
+<span class="nc" id="L587">                elements.put(type, optData.get());</span>
+              } else {
+<span class="nc" id="L589">                throw new SeriesException(format(&quot;Tried to load non-existing element of type '%s'&quot;, type));</span>
+              }
+<span class="nc" id="L591">            }</span>
+<span class="nc" id="L592">            return Optional.of(elements);</span>
+          case SC_NOT_FOUND:
+<span class="nc" id="L594">            return Optional.empty();</span>
+          case SC_INTERNAL_SERVER_ERROR:
+<span class="nc" id="L596">            throw new SeriesException(format(&quot;Error while retrieving elements from series '%s'&quot;, seriesID));</span>
+          default:
+<span class="nc" id="L598">            throw new SeriesException(format(&quot;Unexpected status code&quot;, statusCode));</span>
+        }
+      }
+<span class="nc" id="L601">    } catch (Exception e) {</span>
+<span class="nc" id="L602">      logger.warn(&quot;Error while retrieving elements from remote service:&quot;, e);</span>
+<span class="nc" id="L603">      throw new SeriesException(e);</span>
+    } finally {
+<span class="nc" id="L605">      closeConnection(response);</span>
+    }
+  }
+
+  @Override
+  public Optional&lt;byte[]&gt; getSeriesElementData(String seriesID, String type) throws SeriesException {
+<span class="nc" id="L611">    HttpGet get = new HttpGet(&quot;/&quot; + seriesID + &quot;/elements/&quot; + type);</span>
+<span class="nc" id="L612">    ClassicHttpResponse response = getResponse(get, SC_OK, SC_NOT_FOUND, SC_INTERNAL_SERVER_ERROR);</span>
+
+    try {
+<span class="nc bnc" id="L615" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L616">        throw new SeriesException(</span>
+<span class="nc" id="L617">                format(&quot;Error while retrieving element of type '%s' from series '%s'&quot;, type, seriesID));</span>
+      } else {
+<span class="nc" id="L619">        final int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L620" title="All 4 branches missed.">        switch (statusCode) {</span>
+          case SC_OK:
+<span class="nc" id="L622">            return Optional.of(IOUtils.toByteArray(response.getEntity().getContent()));</span>
+          case SC_NOT_FOUND:
+<span class="nc" id="L624">            return Optional.empty();</span>
+          case SC_INTERNAL_SERVER_ERROR:
+<span class="nc" id="L626">            throw new SeriesException(</span>
+<span class="nc" id="L627">                    format(&quot;Error while retrieving element of type '%s' from series '%s'&quot;, type, seriesID));</span>
+          default:
+<span class="nc" id="L629">            throw new SeriesException(format(&quot;Unexpected status code&quot;, statusCode));</span>
+        }
+      }
+<span class="nc" id="L632">    } catch (Exception e) {</span>
+<span class="nc" id="L633">      logger.warn(&quot;Error while retrieving element from remote service:&quot;, e);</span>
+<span class="nc" id="L634">      throw new SeriesException(e);</span>
+    } finally {
+<span class="nc" id="L636">      closeConnection(response);</span>
+    }
+  }
+
+  @Override
+  public boolean updateSeriesElement(String seriesID, String type, byte[] data) throws SeriesException {
+<span class="nc" id="L642">    HttpPut put = new HttpPut(&quot;/&quot; + seriesID + &quot;/elements/&quot; + type);</span>
+<span class="nc" id="L643">    put.setEntity(new ByteArrayEntity(data, ContentType.DEFAULT_BINARY));</span>
+
+<span class="nc" id="L645">    ClassicHttpResponse response = getResponse(put, SC_CREATED, SC_NO_CONTENT, SC_INTERNAL_SERVER_ERROR);</span>
+    try {
+<span class="nc bnc" id="L647" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L648">        throw new SeriesException(format(&quot;Error while updating element of type '%s' in series '%s'&quot;, type, seriesID));</span>
+      } else {
+<span class="nc" id="L650">        final int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L651" title="All 3 branches missed.">        switch (statusCode) {</span>
+          case SC_NO_CONTENT:
+          case SC_CREATED:
+<span class="nc" id="L654">            return true;</span>
+          case SC_INTERNAL_SERVER_ERROR:
+<span class="nc" id="L656">            throw new SeriesException(</span>
+<span class="nc" id="L657">                    format(&quot;Error while updating element of type '%s' in series '%s'&quot;, type, seriesID));</span>
+          default:
+<span class="nc" id="L659">            throw new SeriesException(format(&quot;Unexpected status code&quot;, statusCode));</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L663">      closeConnection(response);</span>
+    }
+  }
+
+  @Override
+  public boolean deleteSeriesElement(String seriesID, String type) throws SeriesException {
+<span class="nc bnc" id="L669" title="All 2 branches missed.">    if (isBlank(seriesID)) {</span>
+<span class="nc" id="L670">      throw new IllegalArgumentException(&quot;Series ID must not be blank&quot;);</span>
+    }
+<span class="nc bnc" id="L672" title="All 2 branches missed.">    if (isBlank(type)) {</span>
+<span class="nc" id="L673">      throw new IllegalArgumentException(&quot;Element type must not be blank&quot;);</span>
+    }
+
+<span class="nc" id="L676">    HttpDelete del = new HttpDelete(&quot;/&quot; + seriesID + &quot;/elements/&quot; + type);</span>
+<span class="nc" id="L677">    ClassicHttpResponse response = getResponse(del, SC_NO_CONTENT, SC_NOT_FOUND, SC_INTERNAL_SERVER_ERROR);</span>
+    try {
+<span class="nc bnc" id="L679" title="All 2 branches missed.">      if (response == null) {</span>
+<span class="nc" id="L680">        throw new SeriesException(&quot;Unable to remove &quot; + seriesID + &quot; from a remote series index&quot;);</span>
+      } else {
+<span class="nc" id="L682">        final int statusCode = response.getCode();</span>
+<span class="nc bnc" id="L683" title="All 4 branches missed.">        switch (statusCode) {</span>
+          case SC_NO_CONTENT:
+<span class="nc" id="L685">            return true;</span>
+          case SC_NOT_FOUND:
+<span class="nc" id="L687">            return false;</span>
+          case SC_INTERNAL_SERVER_ERROR:
+<span class="nc" id="L689">            throw new SeriesException(</span>
+<span class="nc" id="L690">                    format(&quot;Error while deleting element of type '%s' from series '%s'&quot;, type, seriesID));</span>
+          default:
+<span class="nc" id="L692">            throw new SeriesException(format(&quot;Unexpected status code&quot;, statusCode));</span>
+        }
+      }
+    } finally {
+<span class="nc" id="L696">      closeConnection(response);</span>
+    }
+  }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

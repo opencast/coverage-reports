@@ -1,0 +1,545 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang=""><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>WaveformServiceImpl.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Opencast :: waveform-ffmpeg</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.waveform.ffmpeg</a> &gt; <span class="el_source">WaveformServiceImpl.java</span></div><h1>WaveformServiceImpl.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.waveform.ffmpeg;
+
+import org.opencastproject.job.api.AbstractJobProducer;
+import org.opencastproject.job.api.Job;
+import org.opencastproject.mediapackage.Attachment;
+import org.opencastproject.mediapackage.MediaPackageElement.Type;
+import org.opencastproject.mediapackage.MediaPackageElementBuilder;
+import org.opencastproject.mediapackage.MediaPackageElementBuilderFactory;
+import org.opencastproject.mediapackage.MediaPackageElementParser;
+import org.opencastproject.mediapackage.MediaPackageException;
+import org.opencastproject.mediapackage.Track;
+import org.opencastproject.security.api.OrganizationDirectoryService;
+import org.opencastproject.security.api.SecurityService;
+import org.opencastproject.security.api.UserDirectoryService;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.serviceregistry.api.ServiceRegistryException;
+import org.opencastproject.util.IoSupport;
+import org.opencastproject.util.LoadUtil;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.waveform.api.WaveformService;
+import org.opencastproject.waveform.api.WaveformServiceException;
+import org.opencastproject.workspace.api.Workspace;
+
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.io.FilenameUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.osgi.service.cm.ConfigurationException;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Modified;
+import org.osgi.service.component.annotations.Reference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+
+/**
+ * This service creates a waveform image from a media file with at least one audio channel.
+ * This will be done using ffmpeg.
+ */
+@Component(
+    immediate = true,
+    service = { WaveformService.class },
+    property = {
+        &quot;service.description=Waveform Service&quot;
+    }
+)
+public class WaveformServiceImpl extends AbstractJobProducer implements WaveformService {
+
+  /** The logging facility */
+<span class="fc" id="L86">  protected static final Logger logger = LoggerFactory.getLogger(WaveformServiceImpl.class);</span>
+
+  /** Path to the executable */
+<span class="fc" id="L89">  protected String binary = DEFAULT_FFMPEG_BINARY;</span>
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_JOB_LOAD */
+  public static final String WAVEFORM_JOB_LOAD_CONFIG_KEY = &quot;job.load.waveform&quot;;
+
+  /** The default job load of a waveform job */
+  public static final float DEFAULT_WAVEFORM_JOB_LOAD = 0.1f;
+
+  /** The key to look for in the service configuration file to override the DEFAULT_FFMPEG_BINARY */
+  public static final String FFMPEG_BINARY_CONFIG_KEY = &quot;org.opencastproject.composer.ffmpeg.path&quot;;
+
+  /** The default path to the ffmpeg binary */
+  public static final String DEFAULT_FFMPEG_BINARY = &quot;ffmpeg&quot;;
+
+  /** The number of trailing ffmpeg output lines included in the error message of a failed run */
+  private static final int FFMPEG_OUTPUT_TAIL_LINES = 20;
+
+  /** The default waveform image scale algorithm */
+  public static final String DEFAULT_WAVEFORM_SCALE = &quot;lin&quot;;
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_SCALE */
+  public static final String WAVEFORM_SCALE_CONFIG_KEY = &quot;waveform.scale&quot;;
+
+  /** The default value if the waveforms (per audio channel) should be renderen next to each other (if true)
+   * or on top of each other (if false) */
+  public static final boolean DEFAULT_WAVEFORM_SPLIT_CHANNELS = false;
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_SPLIT_CHANNELS */
+  public static final String WAVEFORM_SPLIT_CHANNELS_CONFIG_KEY = &quot;waveform.split.channels&quot;;
+
+  /** The default waveform colors per audio channel */
+<span class="fc" id="L120">  public static final String[] DEFAULT_WAVEFORM_COLOR = { &quot;black&quot; };</span>
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_COLOR */
+  public static final String WAVEFORM_COLOR_CONFIG_KEY = &quot;waveform.color&quot;;
+
+  public static final String DEFAULT_WAVEFORM_FILTER_MODE = &quot;peak&quot;;
+
+  public static final String WAVEFORM_FILTER_MODE_CONFIG_KEY = &quot;waveform.filter-mode&quot;;
+
+  /** The default filter to be optionally prepended to the showwavespic filter */
+<span class="fc" id="L130">  public static final String DEFAULT_WAVEFORM_FILTER_PRE = null;</span>
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_FILTER_PRE */
+  public static final String WAVEFORM_FILTER_PRE_CONFIG_KEY = &quot;waveform.filter.pre&quot;;
+
+  /** The default filter to be optionally appended to the showwavespic filter */
+<span class="fc" id="L136">  public static final String DEFAULT_WAVEFORM_FILTER_POST = null;</span>
+
+  /** The key to look for in the service configuration file to override the DEFAULT_WAVEFORM_FILTER_POST */
+  public static final String WAVEFORM_FILTER_POST_CONFIG_KEY = &quot;waveform.filter.post&quot;;
+
+  /** Resulting collection in the working file repository */
+  public static final String COLLECTION_ID = &quot;waveform&quot;;
+
+  /** List of available operations on jobs */
+<span class="fc" id="L145">  enum Operation {</span>
+<span class="fc" id="L146">    Waveform</span>
+  }
+
+  /** The waveform job load */
+<span class="fc" id="L150">  private float waveformJobLoad = DEFAULT_WAVEFORM_JOB_LOAD;</span>
+
+  /** The waveform image scale algorithm */
+<span class="fc" id="L153">  private String waveformScale = DEFAULT_WAVEFORM_SCALE;</span>
+
+  /** The value if the waveforms (per audio channel) should be rendered next to each other (if true)
+   * or on top of each other (if false) */
+<span class="fc" id="L157">  private boolean waveformSplitChannels = DEFAULT_WAVEFORM_SPLIT_CHANNELS;</span>
+
+  /** The waveform colors per audio channel */
+<span class="fc" id="L160">  private String[] waveformColor = DEFAULT_WAVEFORM_COLOR;</span>
+
+<span class="fc" id="L162">  private String waveformFilterMode = DEFAULT_WAVEFORM_FILTER_MODE;</span>
+
+  /** Filter to be prepended to the showwavespic filter */
+<span class="fc" id="L165">  private String waveformFilterPre = DEFAULT_WAVEFORM_FILTER_PRE;</span>
+
+  /** Filter to be appended to the showwavespic filter */
+<span class="fc" id="L168">  private String waveformFilterPost = DEFAULT_WAVEFORM_FILTER_POST;</span>
+
+  /** Reference to the service registry */
+<span class="fc" id="L171">  private ServiceRegistry serviceRegistry = null;</span>
+
+  /** The workspace to use when retrieving remote media files */
+<span class="fc" id="L174">  private Workspace workspace = null;</span>
+
+  /** The security service */
+<span class="fc" id="L177">  private SecurityService securityService = null;</span>
+
+  /** The user directory service */
+<span class="fc" id="L180">  private UserDirectoryService userDirectoryService = null;</span>
+
+  /** The organization directory service */
+<span class="fc" id="L183">  private OrganizationDirectoryService organizationDirectoryService = null;</span>
+
+  public WaveformServiceImpl() {
+<span class="fc" id="L186">    super(JOB_TYPE);</span>
+<span class="fc" id="L187">  }</span>
+
+  @Activate
+  public void activate(ComponentContext cc, Map&lt;String, Object&gt; properties) throws ConfigurationException {
+<span class="nc" id="L191">    super.activate(cc);</span>
+<span class="nc" id="L192">    logger.info(&quot;Activate ffmpeg waveform service&quot;);</span>
+<span class="nc" id="L193">    final String path = cc.getBundleContext().getProperty(FFMPEG_BINARY_CONFIG_KEY);</span>
+<span class="nc bnc" id="L194" title="All 2 branches missed.">    binary = (path == null ? DEFAULT_FFMPEG_BINARY : path);</span>
+<span class="nc" id="L195">    logger.debug(&quot;ffmpeg binary set to {}&quot;, binary);</span>
+<span class="nc" id="L196">    updated(properties);</span>
+<span class="nc" id="L197">  }</span>
+
+  @Modified
+  public void updated(Map&lt;String, Object&gt; properties) throws ConfigurationException {
+<span class="fc" id="L201">    logger.debug(&quot;Configuring the waveform service&quot;);</span>
+<span class="fc" id="L202">    waveformJobLoad = LoadUtil.getConfiguredLoadValue(properties,</span>
+<span class="fc" id="L203">            WAVEFORM_JOB_LOAD_CONFIG_KEY, DEFAULT_WAVEFORM_JOB_LOAD, serviceRegistry);</span>
+
+<span class="fc" id="L205">    Object val = properties.get(WAVEFORM_SCALE_CONFIG_KEY);</span>
+<span class="pc bpc" id="L206" title="1 of 2 branches missed.">    if (val != null) {</span>
+<span class="pc bpc" id="L207" title="1 of 2 branches missed.">      if (StringUtils.isNotEmpty((String) val)) {</span>
+<span class="pc bpc" id="L208" title="3 of 4 branches missed.">        if (!&quot;lin&quot;.equals(val) &amp;&amp; !&quot;log&quot;.equals(val)) {</span>
+<span class="nc" id="L209">          logger.warn(&quot;Waveform scale configuration value '{}' is not in set of predefined values (lin, log). &quot;</span>
+                  + &quot;The waveform image extraction job may fail.&quot;, val);
+        }
+<span class="fc" id="L212">        waveformScale = (String) val;</span>
+      }
+    }
+
+<span class="fc" id="L216">    val = properties.get(WAVEFORM_SPLIT_CHANNELS_CONFIG_KEY);</span>
+<span class="pc bpc" id="L217" title="1 of 2 branches missed.">    if (val != null) {</span>
+<span class="fc" id="L218">      waveformSplitChannels = Boolean.parseBoolean((String) val);</span>
+    }
+
+<span class="fc" id="L221">    val = properties.get(WAVEFORM_COLOR_CONFIG_KEY);</span>
+<span class="pc bpc" id="L222" title="2 of 4 branches missed.">    if (val != null &amp;&amp; StringUtils.isNotEmpty((String) val)) {</span>
+<span class="fc" id="L223">      String colorValue = (String) val;</span>
+<span class="pc bpc" id="L224" title="2 of 4 branches missed.">      if (StringUtils.isNotEmpty(colorValue) &amp;&amp; StringUtils.isNotBlank(colorValue)) {</span>
+<span class="fc" id="L225">        waveformColor = StringUtils.split(colorValue, &quot;, |:;&quot;);</span>
+      }
+    }
+
+<span class="fc" id="L229">    val = properties.get(WAVEFORM_FILTER_MODE_CONFIG_KEY);</span>
+<span class="pc bpc" id="L230" title="2 of 4 branches missed.">    if (val != null &amp;&amp; StringUtils.isNotEmpty((String) val)) {</span>
+<span class="pc bpc" id="L231" title="2 of 4 branches missed.">      if (!&quot;average&quot;.equals(val) &amp;&amp; !&quot;peak&quot;.equals(val)) {</span>
+<span class="nc" id="L232">        logger.warn(&quot;Waveform filter mode configuration value '{}' is not in set of predefined values (average, peak). &quot;</span>
+                + &quot;The waveform image extraction job may fail.&quot;, val);
+      }
+<span class="fc" id="L235">      waveformFilterMode = (String) val;</span>
+    }
+
+<span class="fc" id="L238">    val = properties.get(WAVEFORM_FILTER_PRE_CONFIG_KEY);</span>
+<span class="pc bpc" id="L239" title="1 of 2 branches missed.">    if (val != null) {</span>
+<span class="nc" id="L240">      waveformFilterPre = StringUtils.trimToNull((String) val);</span>
+    } else {
+<span class="fc" id="L242">      waveformFilterPre = null;</span>
+    }
+
+<span class="fc" id="L245">    val = properties.get(WAVEFORM_FILTER_POST_CONFIG_KEY);</span>
+<span class="pc bpc" id="L246" title="1 of 2 branches missed.">    if (val != null) {</span>
+<span class="nc" id="L247">      waveformFilterPost = StringUtils.trimToNull((String) val);</span>
+    } else {
+<span class="fc" id="L249">      waveformFilterPost = null;</span>
+    }
+<span class="fc" id="L251">  }</span>
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.waveform.api.WaveformService#createWaveformImage(org.opencastproject.mediapackage.Track,
+   *         int, int, int, int, String)
+   */
+  @Override
+  public Job createWaveformImage(
+      Track sourceTrack, int pixelsPerMinute, int minWidth, int maxWidth, int height, String color
+  ) throws MediaPackageException, WaveformServiceException {
+    try {
+<span class="fc" id="L264">      return serviceRegistry.createJob(jobType, Operation.Waveform.toString(),</span>
+<span class="fc" id="L265">          Arrays.asList(</span>
+<span class="fc" id="L266">              MediaPackageElementParser.getAsXml(sourceTrack),</span>
+<span class="fc" id="L267">              Integer.toString(pixelsPerMinute),</span>
+<span class="fc" id="L268">              Integer.toString(minWidth),</span>
+<span class="fc" id="L269">              Integer.toString(maxWidth),</span>
+<span class="fc" id="L270">              Integer.toString(height),</span>
+              color
+          ),
+<span class="fc" id="L273">          waveformJobLoad</span>
+      );
+<span class="nc" id="L275">    } catch (ServiceRegistryException ex) {</span>
+<span class="nc" id="L276">      throw new WaveformServiceException(&quot;Unable to create waveform job&quot;, ex);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#process(org.opencastproject.job.api.Job)
+   */
+  @Override
+  protected String process(Job job) throws Exception {
+<span class="fc" id="L287">    Operation op = null;</span>
+<span class="fc" id="L288">    String operation = job.getOperation();</span>
+<span class="fc" id="L289">    List&lt;String&gt; arguments = job.getArguments();</span>
+    try {
+<span class="fc" id="L291">      op = Operation.valueOf(operation);</span>
+<span class="pc bpc" id="L292" title="1 of 2 branches missed.">      switch (op) {</span>
+        case Waveform:
+<span class="fc" id="L294">          Track track = (Track) MediaPackageElementParser.getFromXml(arguments.get(0));</span>
+<span class="fc" id="L295">          int pixelsPerMinute = Integer.parseInt(arguments.get(1));</span>
+<span class="fc" id="L296">          int minWidth = Integer.parseInt(arguments.get(2));</span>
+<span class="fc" id="L297">          int maxWidth = Integer.parseInt(arguments.get(3));</span>
+<span class="fc" id="L298">          int height = Integer.parseInt(arguments.get(4));</span>
+<span class="fc" id="L299">          String color = arguments.get(5);</span>
+<span class="fc" id="L300">          Attachment waveformMpe = extractWaveform(track, pixelsPerMinute, minWidth, maxWidth, height, color);</span>
+<span class="fc" id="L301">          return MediaPackageElementParser.getAsXml(waveformMpe);</span>
+        default:
+<span class="nc" id="L303">          throw new ServiceRegistryException(&quot;This service can't handle operations of type '&quot; + op + &quot;'&quot;);</span>
+      }
+<span class="nc" id="L305">    } catch (IndexOutOfBoundsException e) {</span>
+<span class="nc" id="L306">      throw new ServiceRegistryException(&quot;This argument list for operation '&quot; + op + &quot;' does not meet expectations&quot;, e);</span>
+<span class="nc" id="L307">    } catch (MediaPackageException | WaveformServiceException e) {</span>
+<span class="nc" id="L308">      throw new ServiceRegistryException(&quot;Error handling operation '&quot; + op + &quot;'&quot;, e);</span>
+    }
+  }
+
+  /**
+   * Create and run waveform extraction ffmpeg command.
+   *
+   * @param track source audio/video track with at least one audio channel
+   * @param pixelsPerMinute width of waveform image in pixels per minute
+   * @param minWidth minimum width of waveform image
+   * @param maxWidth maximum width of waveform image
+   * @param height height of waveform image
+   * @param color color of waveform image
+   * @return waveform image attachment
+   * @throws WaveformServiceException if processing fails
+   */
+  private Attachment extractWaveform(
+      Track track, int pixelsPerMinute, int minWidth, int maxWidth, int height, String color
+  ) throws WaveformServiceException {
+<span class="pc bpc" id="L327" title="1 of 2 branches missed.">    if (!track.hasAudio()) {</span>
+<span class="nc" id="L328">      throw new WaveformServiceException(&quot;Track has no audio&quot;);</span>
+    }
+
+    // copy source file into workspace
+    File mediaFile;
+    try {
+<span class="fc" id="L334">      mediaFile = workspace.get(track.getURI());</span>
+<span class="nc" id="L335">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L336">      throw new WaveformServiceException(</span>
+          &quot;Error finding the media file in the workspace&quot;, e);
+<span class="nc" id="L338">    } catch (IOException e) {</span>
+<span class="nc" id="L339">      throw new WaveformServiceException(</span>
+          &quot;Error reading the media file in the workspace&quot;, e);
+<span class="fc" id="L341">    }</span>
+
+<span class="fc" id="L343">    String waveformFilePath = FilenameUtils.removeExtension(mediaFile.getAbsolutePath())</span>
+<span class="fc" id="L344">            .concat('-' + track.getIdentifier()).concat(&quot;-waveform.png&quot;);</span>
+
+<span class="fc" id="L346">    int width = getWaveformImageWidth(track, pixelsPerMinute, minWidth, maxWidth);</span>
+
+    // create ffmpeg command
+<span class="fc" id="L349">    String[] command = new String[] {</span>
+        binary,
+        &quot;-nostats&quot;, &quot;-nostdin&quot;, &quot;-hide_banner&quot;,
+        // A leftover file at this path can only be from a prior run of this same job; without -y, some ffmpeg
+        // versions exit 0 without overwriting it, so Opencast would upload the stale image as if it succeeded.
+        &quot;-y&quot;,
+<span class="fc" id="L355">        &quot;-i&quot;, mediaFile.getAbsolutePath(),</span>
+<span class="fc" id="L356">        &quot;-lavfi&quot;, createWaveformFilter(width, height, color),</span>
+        &quot;-frames:v&quot;, &quot;1&quot;,
+        &quot;-an&quot;, &quot;-vn&quot;, &quot;-sn&quot;,
+        waveformFilePath
+    };
+<span class="fc" id="L361">    logger.debug(&quot;Start waveform ffmpeg process: {}&quot;, StringUtils.join(command, &quot; &quot;));</span>
+<span class="fc" id="L362">    logger.info(&quot;Create waveform image file for track '{}' at {}&quot;, track.getIdentifier(), waveformFilePath);</span>
+
+    // run ffmpeg
+<span class="fc" id="L365">    ProcessBuilder pb = new ProcessBuilder(command);</span>
+<span class="fc" id="L366">    pb.redirectErrorStream(true);</span>
+<span class="fc" id="L367">    Process ffmpegProcess = null;</span>
+<span class="fc" id="L368">    int exitCode = 1;</span>
+<span class="fc" id="L369">    BufferedReader errStream = null;</span>
+<span class="fc" id="L370">    Deque&lt;String&gt; outputTail = new ArrayDeque&lt;&gt;();</span>
+    try {
+<span class="fc" id="L372">      ffmpegProcess = pb.start();</span>
+
+<span class="fc" id="L374">      errStream = new BufferedReader(new InputStreamReader(ffmpegProcess.getInputStream()));</span>
+<span class="fc" id="L375">      String line = errStream.readLine();</span>
+<span class="fc bfc" id="L376" title="All 2 branches covered.">      while (line != null) {</span>
+<span class="fc" id="L377">        logger.debug(line);</span>
+<span class="pc bpc" id="L378" title="1 of 2 branches missed.">        if (outputTail.size() == FFMPEG_OUTPUT_TAIL_LINES) {</span>
+<span class="nc" id="L379">          outputTail.removeFirst();</span>
+        }
+<span class="fc" id="L381">        outputTail.addLast(line);</span>
+<span class="fc" id="L382">        line = errStream.readLine();</span>
+      }
+
+<span class="fc" id="L385">      exitCode = ffmpegProcess.waitFor();</span>
+<span class="nc" id="L386">    } catch (IOException ex) {</span>
+<span class="nc" id="L387">      throw new WaveformServiceException(&quot;Start ffmpeg process failed&quot;, ex);</span>
+<span class="nc" id="L388">    } catch (InterruptedException ex) {</span>
+<span class="nc" id="L389">      throw new WaveformServiceException(&quot;Waiting for encoder process exited was interrupted unexpectedly&quot;, ex);</span>
+    } finally {
+<span class="fc" id="L391">      IoSupport.closeQuietly(ffmpegProcess);</span>
+<span class="fc" id="L392">      IoSupport.closeQuietly(errStream);</span>
+<span class="pc bpc" id="L393" title="1 of 2 branches missed.">      if (exitCode != 0) {</span>
+        try {
+<span class="nc" id="L395">          FileUtils.forceDelete(new File(waveformFilePath));</span>
+<span class="nc" id="L396">        } catch (IOException e) {</span>
+          // it is ok, no output file was generated by ffmpeg
+<span class="nc" id="L398">        }</span>
+      }
+    }
+
+<span class="pc bpc" id="L402" title="1 of 2 branches missed.">    if (exitCode != 0) {</span>
+<span class="nc" id="L403">      throw new WaveformServiceException(String.format(&quot;The encoder process exited abnormally with exit code %s &quot;</span>
+              + &quot;using command\n%s\nLast ffmpeg output:\n%s&quot;,
+<span class="nc" id="L405">              exitCode, String.join(&quot; &quot;, command), String.join(&quot;\n&quot;, outputTail)));</span>
+    }
+
+    // put waveform image into workspace
+<span class="fc" id="L409">    FileInputStream waveformFileInputStream = null;</span>
+    URI waveformFileUri;
+    try {
+<span class="fc" id="L412">      waveformFileInputStream = new FileInputStream(waveformFilePath);</span>
+<span class="fc" id="L413">      waveformFileUri = workspace.putInCollection(COLLECTION_ID,</span>
+<span class="fc" id="L414">              FilenameUtils.getName(waveformFilePath), waveformFileInputStream);</span>
+<span class="fc" id="L415">      logger.info(&quot;Copied the created waveform to the workspace {}&quot;, waveformFileUri);</span>
+<span class="nc" id="L416">    } catch (FileNotFoundException ex) {</span>
+<span class="nc" id="L417">      throw new WaveformServiceException(String.format(&quot;Waveform image file '%s' not found&quot;, waveformFilePath), ex);</span>
+<span class="nc" id="L418">    } catch (IOException ex) {</span>
+<span class="nc" id="L419">      throw new WaveformServiceException(String.format(</span>
+              &quot;Can't write waveform image file '%s' to workspace&quot;, waveformFilePath), ex);
+<span class="nc" id="L421">    } catch (IllegalArgumentException ex) {</span>
+<span class="nc" id="L422">      throw new WaveformServiceException(ex);</span>
+    } finally {
+<span class="fc" id="L424">      IoSupport.closeQuietly(waveformFileInputStream);</span>
+<span class="fc" id="L425">      logger.info(&quot;Deleted local waveform image file at {}&quot;, waveformFilePath);</span>
+<span class="fc" id="L426">      FileUtils.deleteQuietly(new File(waveformFilePath));</span>
+    }
+
+    // create media package element
+<span class="fc" id="L430">    MediaPackageElementBuilder mpElementBuilder = MediaPackageElementBuilderFactory.newInstance().newElementBuilder();</span>
+    // it is up to the workflow operation handler to set the attachment flavor
+<span class="fc" id="L432">    Attachment waveformMpe = (Attachment) mpElementBuilder.elementFromURI(</span>
+<span class="fc" id="L433">            waveformFileUri, Type.Attachment, track.getFlavor());</span>
+<span class="fc" id="L434">    waveformMpe.generateIdentifier();</span>
+<span class="fc" id="L435">    return waveformMpe;</span>
+  }
+
+  /**
+   * Create an ffmpeg waveform filter with parameters based on input track and service configuration.
+   *
+   * @param width width of waveform image
+   * @param height height of waveform image
+   * @param color color of waveform image
+   * @return ffmpeg filter parameter
+   */
+  private String createWaveformFilter(int width, int height, String color) {
+<span class="fc" id="L447">    StringBuilder filterBuilder = new StringBuilder();</span>
+<span class="pc bpc" id="L448" title="1 of 2 branches missed.">    if (waveformFilterPre != null) {</span>
+<span class="nc" id="L449">      filterBuilder.append(waveformFilterPre);</span>
+<span class="nc" id="L450">      filterBuilder.append(&quot;,&quot;);</span>
+    }
+<span class="fc" id="L452">    String[] waveformOperationColors = null;</span>
+    //If the color was set, override the defaults
+<span class="pc bpc" id="L454" title="1 of 2 branches missed.">    if (StringUtils.isNotBlank(color)) {</span>
+<span class="fc" id="L455">      waveformOperationColors = StringUtils.split(color, &quot;|&quot;);</span>
+    } else {
+<span class="nc" id="L457">      waveformOperationColors = waveformColor;</span>
+    }
+<span class="fc" id="L459">    filterBuilder.append(&quot;showwavespic=&quot;);</span>
+<span class="fc" id="L460">    filterBuilder.append(&quot;split_channels=&quot;);</span>
+<span class="pc bpc" id="L461" title="1 of 2 branches missed.">    filterBuilder.append(waveformSplitChannels ? 1 : 0);</span>
+<span class="fc" id="L462">    filterBuilder.append(&quot;:s=&quot;);</span>
+<span class="fc" id="L463">    filterBuilder.append(width);</span>
+<span class="fc" id="L464">    filterBuilder.append(&quot;x&quot;);</span>
+<span class="fc" id="L465">    filterBuilder.append(height);</span>
+<span class="fc" id="L466">    filterBuilder.append(&quot;:scale=&quot;);</span>
+<span class="fc" id="L467">    filterBuilder.append(waveformScale);</span>
+<span class="fc" id="L468">    filterBuilder.append(&quot;:filter=&quot;);</span>
+<span class="fc" id="L469">    filterBuilder.append(waveformFilterMode);</span>
+<span class="fc" id="L470">    filterBuilder.append(&quot;:colors=&quot;);</span>
+<span class="fc" id="L471">    filterBuilder.append(StringUtils.join(Arrays.asList(waveformOperationColors), &quot;|&quot;));</span>
+<span class="pc bpc" id="L472" title="1 of 2 branches missed.">    if (waveformFilterPost != null) {</span>
+<span class="nc" id="L473">      filterBuilder.append(&quot;,&quot;);</span>
+<span class="nc" id="L474">      filterBuilder.append(waveformFilterPost);</span>
+    }
+<span class="fc" id="L476">    return filterBuilder.toString();</span>
+  }
+
+  /**
+   * Return the waveform image width build from input track and service configuration.
+   *
+   * @param track source audio/video track with at least one audio channel
+   * @param pixelsPerMinute width of waveform image in pixels per minute
+   * @param minWidth minimum width of waveform image
+   * @param maxWidth maximum width of waveform image
+   * @return waveform image width
+   */
+  private int getWaveformImageWidth(Track track, int pixelsPerMinute, int minWidth, int maxWidth) {
+<span class="fc" id="L489">    int imageWidth = minWidth;</span>
+<span class="pc bpc" id="L490" title="1 of 2 branches missed.">    if (track.getDuration() &gt; 0) {</span>
+<span class="fc" id="L491">      int trackDurationMinutes = (int) TimeUnit.MILLISECONDS.toMinutes(track.getDuration());</span>
+<span class="pc bpc" id="L492" title="2 of 4 branches missed.">      if (pixelsPerMinute &gt; 0 &amp;&amp; trackDurationMinutes &gt; 0) {</span>
+<span class="nc" id="L493">        imageWidth = Math.max(minWidth, trackDurationMinutes * pixelsPerMinute);</span>
+<span class="nc" id="L494">        imageWidth = Math.min(maxWidth, imageWidth);</span>
+      }
+    }
+<span class="fc" id="L497">    return imageWidth;</span>
+  }
+
+  @Override
+  protected ServiceRegistry getServiceRegistry() {
+<span class="nc" id="L502">    return serviceRegistry;</span>
+  }
+
+  @Override
+  protected SecurityService getSecurityService() {
+<span class="nc" id="L507">    return securityService;</span>
+  }
+
+  @Override
+  protected UserDirectoryService getUserDirectoryService() {
+<span class="nc" id="L512">    return userDirectoryService;</span>
+  }
+
+  @Override
+  protected OrganizationDirectoryService getOrganizationDirectoryService() {
+<span class="nc" id="L517">    return organizationDirectoryService;</span>
+  }
+
+  @Reference
+  public void setServiceRegistry(ServiceRegistry serviceRegistry) {
+<span class="fc" id="L522">    this.serviceRegistry = serviceRegistry;</span>
+<span class="fc" id="L523">  }</span>
+
+  @Reference
+  public void setSecurityService(SecurityService securityService) {
+<span class="nc" id="L527">    this.securityService = securityService;</span>
+<span class="nc" id="L528">  }</span>
+
+  @Reference
+  public void setUserDirectoryService(UserDirectoryService userDirectoryService) {
+<span class="nc" id="L532">    this.userDirectoryService = userDirectoryService;</span>
+<span class="nc" id="L533">  }</span>
+
+  @Reference
+  public void setOrganizationDirectoryService(OrganizationDirectoryService organizationDirectoryService) {
+<span class="nc" id="L537">    this.organizationDirectoryService = organizationDirectoryService;</span>
+<span class="nc" id="L538">  }</span>
+
+  @Reference
+  public void setWorkspace(Workspace workspace) {
+<span class="fc" id="L542">    this.workspace = workspace;</span>
+<span class="fc" id="L543">  }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

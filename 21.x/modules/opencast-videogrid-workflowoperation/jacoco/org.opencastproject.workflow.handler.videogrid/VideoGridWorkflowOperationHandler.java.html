@@ -1,0 +1,773 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang=""><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>VideoGridWorkflowOperationHandler.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Opencast :: videogrid-workflowoperation</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.workflow.handler.videogrid</a> &gt; <span class="el_source">VideoGridWorkflowOperationHandler.java</span></div><h1>VideoGridWorkflowOperationHandler.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+package org.opencastproject.workflow.handler.videogrid;
+
+import static java.lang.String.format;
+
+import org.opencastproject.composer.api.ComposerService;
+import org.opencastproject.composer.api.EncoderException;
+import org.opencastproject.composer.api.EncodingProfile;
+import org.opencastproject.composer.layout.Dimension;
+import org.opencastproject.inspection.api.MediaInspectionException;
+import org.opencastproject.inspection.api.MediaInspectionService;
+import org.opencastproject.job.api.Job;
+import org.opencastproject.job.api.JobContext;
+import org.opencastproject.mediapackage.MediaPackage;
+import org.opencastproject.mediapackage.MediaPackageElementFlavor;
+import org.opencastproject.mediapackage.MediaPackageElementParser;
+import org.opencastproject.mediapackage.MediaPackageException;
+import org.opencastproject.mediapackage.Track;
+import org.opencastproject.mediapackage.TrackSupport;
+import org.opencastproject.mediapackage.VideoStream;
+import org.opencastproject.mediapackage.selector.TrackSelector;
+import org.opencastproject.mediapackage.track.TrackImpl;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.smil.api.util.SmilUtil;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.util.data.Tuple;
+import org.opencastproject.videogrid.api.VideoGridSection;
+import org.opencastproject.videogrid.api.VideoGridService;
+import org.opencastproject.videogrid.api.VideoGridServiceException;
+import org.opencastproject.workflow.api.AbstractWorkflowOperationHandler;
+import org.opencastproject.workflow.api.ConfiguredTagsAndFlavors;
+import org.opencastproject.workflow.api.WorkflowInstance;
+import org.opencastproject.workflow.api.WorkflowOperationException;
+import org.opencastproject.workflow.api.WorkflowOperationHandler;
+import org.opencastproject.workflow.api.WorkflowOperationInstance;
+import org.opencastproject.workflow.api.WorkflowOperationResult;
+import org.opencastproject.workspace.api.Workspace;
+
+import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
+
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.tuple.ImmutablePair;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Reference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+import org.w3c.dom.smil.SMILDocument;
+import org.w3c.dom.smil.SMILElement;
+import org.w3c.dom.smil.SMILMediaElement;
+import org.w3c.dom.smil.SMILParElement;
+import org.xml.sax.SAXException;
+
+import java.io.IOException;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+/**
+ * The workflow definition for handling multiple videos that have overlapping playtime, e.g. webcam videos from
+ * a video conference call.
+ * Checks which videos are currently playing and dynamically scales them to fit in a single video.
+ *
+ * Relies on a smil with videoBegin and duration times, as is created by ingest through addPartialTrack.
+ * Will pad sections where no video is playing with a background color. This includes beginning and end.
+ *
+ * Returns the final video to the target flavor
+ */
+@Component(
+    immediate = true,
+    service = WorkflowOperationHandler.class,
+    property = {
+        &quot;service.description=Video Grid Workflow Operation Handler&quot;,
+        &quot;workflow.operation=videogrid&quot;
+    }
+)
+<span class="fc" id="L103">public class VideoGridWorkflowOperationHandler extends AbstractWorkflowOperationHandler {</span>
+
+  /** Workflow configuration keys */
+  private static final String SOURCE_FLAVORS = &quot;source-flavors&quot;;
+  private static final String SOURCE_SMIL_FLAVOR = &quot;source-smil-flavor&quot;;
+  private static final String CONCAT_ENCODING_PROFILE = &quot;concat-encoding-profile&quot;;
+
+  private static final String OPT_RESOLUTION = &quot;resolution&quot;;
+  private static final String OPT_BACKGROUND_COLOR = &quot;background-color&quot;;
+
+  /** The logging facility */
+<span class="fc" id="L114">  private static final Logger logger = LoggerFactory.getLogger(VideoGridWorkflowOperationHandler.class);</span>
+
+  /** Constants */
+  private static final String NODE_TYPE_VIDEO = &quot;video&quot;;
+
+  /** Services */
+<span class="fc" id="L120">  private VideoGridService videoGridService = null;</span>
+<span class="fc" id="L121">  private MediaInspectionService inspectionService = null;</span>
+<span class="fc" id="L122">  private ComposerService composerService = null;</span>
+
+  /** Service Callbacks **/
+  @Reference
+  public void setWorkspace(Workspace workspace) {
+<span class="fc" id="L127">    this.workspace = workspace;</span>
+<span class="fc" id="L128">  }</span>
+  @Reference
+  public void setVideoGridService(VideoGridService videoGridService) {
+<span class="fc" id="L131">    this.videoGridService = videoGridService;</span>
+<span class="fc" id="L132">  }</span>
+  @Reference
+  protected void setMediaInspectionService(MediaInspectionService inspectionService) {
+<span class="fc" id="L135">    this.inspectionService = inspectionService;</span>
+<span class="fc" id="L136">  }</span>
+  @Reference
+  public void setComposerService(ComposerService composerService) {
+<span class="fc" id="L139">    this.composerService = composerService;</span>
+<span class="fc" id="L140">  }</span>
+  @Reference
+  @Override
+  public void setServiceRegistry(ServiceRegistry serviceRegistry) {
+<span class="nc" id="L144">    super.setServiceRegistry(serviceRegistry);</span>
+<span class="nc" id="L145">  }</span>
+
+  /** Structs to store data and make code more readable **/
+  /**
+   * Holds basic information on the final video, which is for example used to appropriately place and scale
+   * individual videos.
+   */
+  class LayoutArea {
+<span class="fc" id="L153">    private int x = 0;</span>
+<span class="fc" id="L154">    private int y = 0;</span>
+<span class="fc" id="L155">    private int width = 1920;</span>
+<span class="fc" id="L156">    private int height = 1080;</span>
+<span class="fc" id="L157">    private String name = &quot;webcam&quot;;</span>
+<span class="fc" id="L158">    private String bgColor = &quot;0xFFFFFF&quot;;</span>
+
+    public int getX() {
+<span class="nc" id="L161">      return x;</span>
+    }
+    public void setX(int x) {
+<span class="nc" id="L164">      this.x = x;</span>
+<span class="nc" id="L165">    }</span>
+    public int getY() {
+<span class="nc" id="L167">      return y;</span>
+    }
+    public void setY(int y) {
+<span class="nc" id="L170">      this.y = y;</span>
+<span class="nc" id="L171">    }</span>
+    public int getWidth() {
+<span class="fc" id="L173">      return width;</span>
+    }
+    public void setWidth(int width) {
+<span class="nc" id="L176">      this.width = width;</span>
+<span class="nc" id="L177">    }</span>
+    public int getHeight() {
+<span class="fc" id="L179">      return height;</span>
+    }
+    public void setHeight(int height) {
+<span class="nc" id="L182">      this.height = height;</span>
+<span class="nc" id="L183">    }</span>
+    public String getName() {
+<span class="nc" id="L185">      return name;</span>
+    }
+    public void setName(String name) {
+<span class="nc" id="L188">      this.name = name;</span>
+<span class="nc" id="L189">    }</span>
+    public String getBgColor() {
+<span class="nc" id="L191">      return bgColor;</span>
+    }
+    public void setBgColor(String bgColor) {
+<span class="nc" id="L194">      this.bgColor = bgColor;</span>
+<span class="nc" id="L195">    }</span>
+
+<span class="fc" id="L197">    LayoutArea(int width, int height) {</span>
+<span class="fc" id="L198">      this.width = width;</span>
+<span class="fc" id="L199">      this.height = height;</span>
+<span class="fc" id="L200">    }</span>
+
+    LayoutArea(String name, int x, int y, int width, int height, String bgColor) {
+<span class="fc" id="L203">      this(width, height);</span>
+<span class="fc" id="L204">      this.name = name;</span>
+<span class="fc" id="L205">      this.x = x;</span>
+<span class="fc" id="L206">      this.y = y;</span>
+<span class="fc" id="L207">      this.bgColor = bgColor;</span>
+<span class="fc" id="L208">    }</span>
+  }
+
+  /**
+   * Holds information on a single video beyond what is usually stored in a Track
+   */
+  class VideoInfo {
+<span class="fc" id="L215">    private int aspectRatioWidth = 16;</span>
+<span class="fc" id="L216">    private int aspectRatioHeight = 9;</span>
+
+<span class="fc" id="L218">    private long startTime = 0;</span>
+<span class="fc" id="L219">    private long duration = 0;</span>
+    private Track video;
+
+    public int getAspectRatioWidth() {
+<span class="nc" id="L223">      return aspectRatioWidth;</span>
+    }
+    public void setAspectRatioWidth(int aspectRatioWidth) {
+<span class="nc" id="L226">      this.aspectRatioWidth = aspectRatioWidth;</span>
+<span class="nc" id="L227">    }</span>
+    public int getAspectRatioHeight() {
+<span class="nc" id="L229">      return aspectRatioHeight;</span>
+    }
+    public void setAspectRatioHeight(int aspectRatioHeight) {
+<span class="nc" id="L232">      this.aspectRatioHeight = aspectRatioHeight;</span>
+<span class="nc" id="L233">    }</span>
+    public long getStartTime() {
+<span class="nc" id="L235">      return startTime;</span>
+    }
+    public void setStartTime(long startTime) {
+<span class="nc" id="L238">      this.startTime = startTime;</span>
+<span class="nc" id="L239">    }</span>
+    public long getDuration() {
+<span class="nc" id="L241">      return duration;</span>
+    }
+    public void setDuration(long duration) {
+<span class="nc" id="L244">      this.duration = duration;</span>
+<span class="nc" id="L245">    }</span>
+    public Track getVideo() {
+<span class="fc" id="L247">      return video;</span>
+    }
+    public void setVideo(Track video) {
+<span class="nc" id="L250">      this.video = video;</span>
+<span class="nc" id="L251">    }</span>
+
+
+<span class="fc" id="L254">    VideoInfo() {</span>
+
+<span class="fc" id="L256">    }</span>
+
+<span class="fc" id="L258">    VideoInfo(int height, int width) {</span>
+<span class="fc" id="L259">      aspectRatioWidth = width;</span>
+<span class="fc" id="L260">      aspectRatioHeight = height;</span>
+<span class="fc" id="L261">    }</span>
+
+    VideoInfo(Track video, long timeStamp, int aspectRatioHeight, int aspectRatioWidth, long startTime) {
+<span class="fc" id="L264">      this(aspectRatioHeight, aspectRatioWidth);</span>
+<span class="fc" id="L265">      this.video = video;</span>
+<span class="fc" id="L266">      this.startTime = startTime;</span>
+<span class="fc" id="L267">    }</span>
+  }
+
+  /**
+   * A section of the complete edit decision list.
+   * A new section is defined whenever a video becomes active or inactive.
+   * Therefore it contains information on the timing as well as all currently active videos in the section.
+   */
+  class EditDecisionListSection {
+<span class="fc" id="L276">    private long timeStamp = 0;</span>
+<span class="fc" id="L277">    private long nextTimeStamp = 0;</span>
+    private List&lt;VideoInfo&gt; areas;
+
+    public long getTimeStamp() {
+<span class="nc" id="L281">      return timeStamp;</span>
+    }
+    public void setTimeStamp(long timeStamp) {
+<span class="nc" id="L284">      this.timeStamp = timeStamp;</span>
+<span class="nc" id="L285">    }</span>
+    public long getNextTimeStamp() {
+<span class="nc" id="L287">      return nextTimeStamp;</span>
+    }
+    public void setNextTimeStamp(long nextTimeStamp) {
+<span class="nc" id="L290">      this.nextTimeStamp = nextTimeStamp;</span>
+<span class="nc" id="L291">    }</span>
+    public List&lt;VideoInfo&gt; getAreas() {
+<span class="fc" id="L293">      return areas;</span>
+    }
+    public void setAreas(List&lt;VideoInfo&gt; areas) {
+<span class="nc" id="L296">      this.areas = areas;</span>
+<span class="nc" id="L297">    }</span>
+
+<span class="fc" id="L299">    EditDecisionListSection() {</span>
+<span class="fc" id="L300">      areas = new ArrayList&lt;VideoInfo&gt;();</span>
+<span class="fc" id="L301">    }</span>
+  }
+
+  /**
+   * Stores relevant information from the source SMIL
+   */
+  class StartStopEvent implements Comparable&lt;StartStopEvent&gt; {
+    private boolean start;
+    private long timeStamp;
+    private Track video;
+    private VideoInfo videoInfo;
+
+    public boolean isStart() {
+<span class="nc" id="L314">      return start;</span>
+    }
+    public void setStart(boolean start) {
+<span class="nc" id="L317">      this.start = start;</span>
+<span class="nc" id="L318">    }</span>
+    public long getTimeStamp() {
+<span class="nc" id="L320">      return timeStamp;</span>
+    }
+    public void setTimeStamp(long timeStamp) {
+<span class="nc" id="L323">      this.timeStamp = timeStamp;</span>
+<span class="nc" id="L324">    }</span>
+    public VideoInfo getVideoInfo() {
+<span class="nc" id="L326">      return videoInfo;</span>
+    }
+    public void setVideoInfo(VideoInfo videoInfo) {
+<span class="nc" id="L329">      this.videoInfo = videoInfo;</span>
+<span class="nc" id="L330">    }</span>
+
+<span class="fc" id="L332">    StartStopEvent(boolean start, Track video, long timeStamp, VideoInfo videoInfo) {</span>
+<span class="fc" id="L333">      this.start = start;</span>
+<span class="fc" id="L334">      this.timeStamp = timeStamp;</span>
+<span class="fc" id="L335">      this.video = video;</span>
+<span class="fc" id="L336">      this.videoInfo = videoInfo;</span>
+<span class="fc" id="L337">    }</span>
+
+    @Override
+    public int compareTo(StartStopEvent o) {
+<span class="fc" id="L341">      return Long.compare(this.timeStamp, o.timeStamp);</span>
+    }
+  }
+
+  @Override
+  public WorkflowOperationResult start(final WorkflowInstance workflowInstance, JobContext context)
+          throws WorkflowOperationException {
+<span class="fc" id="L348">    logger.debug(&quot;Running videogrid workflow operation on workflow {}&quot;, workflowInstance.getId());</span>
+
+<span class="fc" id="L350">    final MediaPackage mediaPackage = (MediaPackage) workflowInstance.getMediaPackage().clone();</span>
+<span class="fc" id="L351">    ConfiguredTagsAndFlavors tagsAndFlavors = getTagsAndFlavors(workflowInstance,</span>
+        Configuration.none, Configuration.many, Configuration.many, Configuration.one);
+
+    // Read config options
+<span class="fc" id="L355">    WorkflowOperationInstance operation = workflowInstance.getCurrentOperation();</span>
+<span class="fc" id="L356">    final MediaPackageElementFlavor smilFlavor = MediaPackageElementFlavor.parseFlavor(</span>
+<span class="fc" id="L357">            getConfig(operation, SOURCE_SMIL_FLAVOR));</span>
+<span class="fc" id="L358">    final MediaPackageElementFlavor targetPresenterFlavor = tagsAndFlavors.getSingleTargetFlavor();</span>
+<span class="fc" id="L359">    String concatEncodingProfile = StringUtils.trimToNull(operation.getConfiguration(CONCAT_ENCODING_PROFILE));</span>
+
+    // Get source flavors
+<span class="fc" id="L362">    final List&lt;MediaPackageElementFlavor&gt; sourceFlavors = tagsAndFlavors.getSrcFlavors();</span>
+
+    // Get tracks from flavor
+<span class="fc" id="L365">    final List&lt;Track&gt; sourceTracks = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L366" title="All 2 branches covered.">    for (MediaPackageElementFlavor sourceFlavor: sourceFlavors) {</span>
+<span class="fc" id="L367">      TrackSelector trackSelector = new TrackSelector();</span>
+<span class="fc" id="L368">      trackSelector.addFlavor(sourceFlavor);</span>
+<span class="fc" id="L369">      sourceTracks.addAll(trackSelector.select(mediaPackage, false));</span>
+<span class="fc" id="L370">    }</span>
+
+    // No tracks? Skip
+<span class="fc bfc" id="L373" title="All 2 branches covered.">    if (sourceTracks.isEmpty()) {</span>
+<span class="fc" id="L374">      logger.warn(&quot;No tracks in source flavors, skipping ...&quot;);</span>
+<span class="fc" id="L375">      return createResult(mediaPackage, WorkflowOperationResult.Action.SKIP);</span>
+    }
+
+    // No concat encoding profile? Fail
+<span class="pc bpc" id="L379" title="1 of 2 branches missed.">    if (concatEncodingProfile == null) {</span>
+<span class="nc" id="L380">      throw new WorkflowOperationException(&quot;Encoding profile must be set!&quot;);</span>
+    }
+<span class="fc" id="L382">    EncodingProfile profile = composerService.getProfile(concatEncodingProfile);</span>
+<span class="fc bfc" id="L383" title="All 2 branches covered.">    if (profile == null) {</span>
+<span class="fc" id="L384">      throw new WorkflowOperationException(&quot;Encoding profile '&quot; + concatEncodingProfile + &quot;' was not found&quot;);</span>
+    }
+
+
+    // Define a general Layout for the final video
+    ImmutablePair&lt;Integer, Integer&gt; resolution;
+    try {
+<span class="fc" id="L391">      resolution = getResolution(getConfig(workflowInstance, OPT_RESOLUTION, &quot;1280x720&quot;));</span>
+<span class="nc" id="L392">    } catch (IllegalArgumentException e) {</span>
+<span class="nc" id="L393">      logger.warn(&quot;Given resolution was not well formatted!&quot;);</span>
+<span class="nc" id="L394">      throw new WorkflowOperationException(e);</span>
+<span class="fc" id="L395">    }</span>
+<span class="fc" id="L396">    logger.info(&quot;The resolution of the final video: {}/{}&quot;, resolution.getLeft(), resolution.getRight());</span>
+
+    // Define a bg color for the final video
+<span class="fc" id="L399">    String bgColor = getConfig(workflowInstance, OPT_BACKGROUND_COLOR, &quot;0xFFFFFF&quot;);</span>
+<span class="fc" id="L400">    final Pattern pattern = Pattern.compile(&quot;0x[A-Fa-f0-9]{6}&quot;);</span>
+<span class="pc bpc" id="L401" title="1 of 2 branches missed.">    if (!pattern.matcher(bgColor).matches()) {</span>
+<span class="nc" id="L402">      logger.warn(&quot;Given color {} was not well formatted!&quot;, bgColor);</span>
+<span class="nc" id="L403">      throw new WorkflowOperationException(&quot;Given color was not well formatted!&quot;);</span>
+    }
+<span class="fc" id="L405">    logger.info(&quot;The background color of the final video: {}&quot;, bgColor);</span>
+
+    // Target tags
+<span class="fc" id="L408">    ConfiguredTagsAndFlavors.TargetTags targetTags = tagsAndFlavors.getTargetTags();</span>
+
+    // Define general layout for the final video
+<span class="fc" id="L411">    LayoutArea layoutArea = new LayoutArea(&quot;webcam&quot;, 0, 0, resolution.getLeft(), resolution.getRight(),</span>
+                                            bgColor);
+
+    // Get SMIL catalog
+    final SMILDocument smilDocument;
+    try {
+<span class="fc" id="L417">      smilDocument = SmilUtil.getSmilDocumentFromMediaPackage(mediaPackage, smilFlavor, workspace);</span>
+<span class="nc" id="L418">    } catch (SAXException e) {</span>
+<span class="nc" id="L419">      throw new WorkflowOperationException(&quot;SMIL is not well formatted&quot;, e);</span>
+<span class="nc" id="L420">    } catch (IOException | NotFoundException e) {</span>
+<span class="nc" id="L421">      throw new WorkflowOperationException(&quot;SMIL could not be found&quot;, e);</span>
+<span class="fc" id="L422">    }</span>
+
+<span class="fc" id="L424">    final SMILParElement parallel = (SMILParElement) smilDocument.getBody().getChildNodes().item(0);</span>
+<span class="fc" id="L425">    final NodeList sequences = parallel.getTimeChildren();</span>
+<span class="fc" id="L426">    final float trackDurationInSeconds = parallel.getDur();</span>
+<span class="fc" id="L427">    final long trackDurationInMs = Math.round(trackDurationInSeconds * 1000f);</span>
+
+    // Get Start- and endtime of the final video from SMIL
+<span class="fc" id="L430">    long finalStartTime = 0;</span>
+<span class="fc" id="L431">    long finalEndTime = trackDurationInMs;</span>
+
+    // Create a list of start and stop events, i.e. every time a new video begins or an old one ends
+    // Create list from SMIL from partial ingests
+<span class="fc" id="L435">    List&lt;StartStopEvent&gt; events = new ArrayList&lt;&gt;();</span>
+<span class="fc" id="L436">    List&lt;Track&gt; videoSourceTracks = new ArrayList&lt;&gt;();</span>
+
+<span class="fc bfc" id="L438" title="All 2 branches covered.">    for (int i = 0; i &lt; sequences.getLength(); i++) {</span>
+<span class="fc" id="L439">      final SMILElement item = (SMILElement) sequences.item(i);</span>
+<span class="fc" id="L440">      NodeList children = item.getChildNodes();</span>
+
+<span class="fc bfc" id="L442" title="All 2 branches covered.">      for (int j = 0; j &lt; children.getLength(); j++) {</span>
+<span class="fc" id="L443">        Node node = children.item(j);</span>
+<span class="fc" id="L444">        SMILMediaElement e = (SMILMediaElement) node;</span>
+
+        // Avoid any element that is not a video or of the source type
+<span class="fc bfc" id="L447" title="All 2 branches covered.">        if (NODE_TYPE_VIDEO.equals(e.getNodeName())) {</span>
+          Track track;
+          try {
+<span class="fc" id="L450">            track = getTrackByID(e.getId(), sourceTracks);</span>
+<span class="fc" id="L451">          } catch (IllegalStateException ex) {</span>
+<span class="fc" id="L452">            logger.info(&quot;No track corresponding to SMIL ID found, skipping SMIL ID {}&quot;, e.getId());</span>
+<span class="fc" id="L453">            continue;</span>
+<span class="fc" id="L454">          }</span>
+<span class="fc" id="L455">          videoSourceTracks.add(track);</span>
+
+<span class="fc" id="L457">          double beginInSeconds = e.getBegin().item(0).getResolvedOffset();</span>
+<span class="fc" id="L458">          long beginInMs = Math.round(beginInSeconds * 1000d);</span>
+<span class="fc" id="L459">          double durationInSeconds = e.getDur();</span>
+<span class="fc" id="L460">          long durationInMs = Math.round(durationInSeconds * 1000d);</span>
+
+          // Gather video information
+<span class="fc" id="L463">          VideoInfo videoInfo = new VideoInfo();</span>
+          // Aspect Ratio, e.g. 16:9
+<span class="fc" id="L465">          List&lt;Track&gt; tmpList = new ArrayList&lt;Track&gt;();</span>
+<span class="fc" id="L466">          tmpList.add(track);</span>
+<span class="fc" id="L467">          LayoutArea trackDimension = determineDimension(tmpList, true);</span>
+<span class="pc bpc" id="L468" title="1 of 2 branches missed.">          if (trackDimension == null) {</span>
+<span class="nc" id="L469">            throw new WorkflowOperationException(&quot;One of the source video tracks did not contain &quot;</span>
+                + &quot;a valid video stream or dimension&quot;);
+          }
+<span class="fc" id="L472">          videoInfo.aspectRatioHeight = trackDimension.getHeight();</span>
+<span class="fc" id="L473">          videoInfo.aspectRatioWidth = trackDimension.getWidth();</span>
+          // &quot;StartTime&quot; is calculated later. It describes how far into the video the next section starts.
+          // (E.g. If webcam2 is started 10 seconds after webcam1, the startTime for webcam1 in the next section is 10)
+<span class="fc" id="L476">          videoInfo.startTime = 0;</span>
+
+<span class="fc" id="L478">          logger.info(&quot;Video information: Width: {}, Height {}, StartTime: {}&quot;, videoInfo.aspectRatioWidth,</span>
+<span class="fc" id="L479">                  videoInfo.aspectRatioHeight, videoInfo.startTime);</span>
+
+<span class="fc" id="L481">          events.add(new StartStopEvent(true, track, beginInMs, videoInfo));</span>
+<span class="fc" id="L482">          events.add(new StartStopEvent(false, track, beginInMs + durationInMs, videoInfo));</span>
+
+        }
+      }
+    }
+
+    // No events? Skip
+<span class="pc bpc" id="L489" title="1 of 2 branches missed.">    if (events.isEmpty()) {</span>
+<span class="nc" id="L490">      logger.warn(&quot;Could not generate sections from given SMIL catalogue for tracks in given flavor, skipping ...&quot;);</span>
+<span class="nc" id="L491">      return createResult(mediaPackage, WorkflowOperationResult.Action.SKIP);</span>
+    }
+
+    // Sort by timestamps ascending
+<span class="fc" id="L495">    Collections.sort(events);</span>
+
+    // Create an edit decision list
+<span class="fc" id="L498">    List&lt;EditDecisionListSection&gt; videoEdl = new ArrayList&lt;EditDecisionListSection&gt;();</span>
+<span class="fc" id="L499">    HashMap&lt;Track, StartStopEvent&gt; activeVideos = new HashMap&lt;&gt;();   // Currently running videos</span>
+
+    // Define starting point
+<span class="fc" id="L502">    EditDecisionListSection start = new EditDecisionListSection();</span>
+<span class="fc" id="L503">    start.timeStamp = finalStartTime;</span>
+<span class="fc" id="L504">    videoEdl.add(start);</span>
+
+    // Define mid-points
+<span class="fc bfc" id="L507" title="All 2 branches covered.">    for (StartStopEvent event : events) {</span>
+<span class="fc bfc" id="L508" title="All 2 branches covered.">      if (event.start) {</span>
+<span class="fc" id="L509">        logger.info(&quot;Add start event at {}&quot;, event.timeStamp);</span>
+<span class="fc" id="L510">        activeVideos.put(event.video, event);</span>
+      } else {
+<span class="fc" id="L512">        logger.info(&quot;Add stop event at {}&quot;, event);</span>
+<span class="fc" id="L513">        activeVideos.remove(event.video);</span>
+      }
+<span class="fc" id="L515">      videoEdl.add(createEditDecisionList(event, activeVideos));</span>
+<span class="fc" id="L516">    }</span>
+
+    // Define ending point
+<span class="fc" id="L519">    EditDecisionListSection endVideo = new EditDecisionListSection();</span>
+<span class="fc" id="L520">    endVideo.timeStamp = finalEndTime;</span>
+<span class="fc" id="L521">    endVideo.nextTimeStamp = finalEndTime;</span>
+<span class="fc" id="L522">    videoEdl.add(endVideo);</span>
+
+    // Pre processing EDL
+<span class="fc bfc" id="L525" title="All 2 branches covered.">    for (int i = 0; i &lt; videoEdl.size() - 1; i++) {</span>
+      // For calculating cut lengths
+<span class="fc" id="L527">      videoEdl.get(i).nextTimeStamp = videoEdl.get(i + 1).timeStamp;</span>
+    }
+
+    // Create a description for each section. The video grid service builds the actual encoding command from it.
+<span class="fc" id="L531">    List&lt;VideoGridSection&gt; sections = new ArrayList&lt;&gt;();</span>
+<span class="fc" id="L532">    List&lt;List&lt;Track&gt;&gt; tracksForSections = new ArrayList&lt;&gt;();  // Tracks used in the section</span>
+<span class="fc bfc" id="L533" title="All 2 branches covered.">    for (EditDecisionListSection edl : videoEdl) {</span>
+      // A too small duration will result in ffmpeg producing a faulty video, so avoid any section smaller than 50ms
+<span class="fc bfc" id="L535" title="All 2 branches covered.">      if (edl.nextTimeStamp - edl.timeStamp &lt; 50) {</span>
+<span class="fc" id="L536">        logger.info(&quot;Skipping {}-length edl entry&quot;, edl.nextTimeStamp - edl.timeStamp);</span>
+<span class="fc" id="L537">        continue;</span>
+      }
+      // Create description for section
+<span class="fc" id="L540">      sections.add(createSection(layoutArea, edl));</span>
+<span class="fc" id="L541">      tracksForSections.add(edl.getAreas().stream().map(m -&gt; m.getVideo()).collect(Collectors.toList()));</span>
+<span class="fc" id="L542">    }</span>
+
+    // Create video tracks for each section
+<span class="fc" id="L545">    List&lt;URI&gt; uris = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L546" title="All 2 branches covered.">    for (int i = 0; i &lt; sections.size(); i++) {</span>
+<span class="fc" id="L547">      logger.info(&quot;Sending section {} of {} to service&quot;, i + 1, sections.size());</span>
+
+      Job job;
+      try {
+<span class="fc" id="L551">        job = videoGridService.createPartialTrack(</span>
+<span class="fc" id="L552">            sections.get(i),</span>
+<span class="fc" id="L553">            tracksForSections.get(i).toArray(new Track[tracksForSections.get(i).size()])</span>
+        );
+<span class="nc" id="L555">      } catch (VideoGridServiceException | org.apache.commons.codec.EncoderException | MediaPackageException</span>
+               | IllegalArgumentException e) {
+<span class="nc" id="L557">        throw new WorkflowOperationException(e);</span>
+<span class="fc" id="L558">      }</span>
+
+<span class="pc bpc" id="L560" title="1 of 2 branches missed.">      if (!waitForStatus(job).isSuccess()) {</span>
+<span class="nc" id="L561">        throw new WorkflowOperationException(</span>
+<span class="nc" id="L562">            String.format(&quot;VideoGrid job for media package '%s' failed&quot;, mediaPackage));</span>
+      }
+
+<span class="fc" id="L565">      Gson gson = new Gson();</span>
+<span class="fc" id="L566">      uris.add(gson.fromJson(job.getPayload(), new TypeToken&lt;URI&gt;() { }.getType()));</span>
+    }
+
+    // Parse uris into tracks and enrich them with metadata
+<span class="fc" id="L570">    List&lt;Track&gt; tracks = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L571" title="All 2 branches covered.">    for (URI uri : uris) {</span>
+<span class="fc" id="L572">      TrackImpl track = new TrackImpl();</span>
+<span class="fc" id="L573">      track.setFlavor(targetPresenterFlavor);</span>
+<span class="fc" id="L574">      track.setURI(uri);</span>
+
+<span class="fc" id="L576">      Job inspection = null;</span>
+      try {
+<span class="fc" id="L578">        inspection = inspectionService.enrich(track, true);</span>
+<span class="nc" id="L579">      } catch (MediaInspectionException | MediaPackageException e) {</span>
+<span class="nc" id="L580">        throw new WorkflowOperationException(&quot;Inspection service could not enrich track&quot;, e);</span>
+<span class="fc" id="L581">      }</span>
+<span class="pc bpc" id="L582" title="1 of 2 branches missed.">      if (!waitForStatus(inspection).isSuccess()) {</span>
+<span class="nc" id="L583">        throw new WorkflowOperationException(String.format(&quot;Failed to add metadata to track.&quot;));</span>
+      }
+
+      try {
+<span class="fc" id="L587">        tracks.add((TrackImpl) MediaPackageElementParser.getFromXml(inspection.getPayload()));</span>
+<span class="nc" id="L588">      } catch (MediaPackageException e) {</span>
+<span class="nc" id="L589">        throw new WorkflowOperationException(&quot;Could not parse track returned by inspection service&quot;, e);</span>
+<span class="fc" id="L590">      }</span>
+<span class="fc" id="L591">    }</span>
+
+    // Concatenate sections
+<span class="fc" id="L594">    Job concatJob = null;</span>
+    try {
+<span class="fc" id="L596">      concatJob = composerService.concat(composerService.getProfile(concatEncodingProfile).getIdentifier(),</span>
+<span class="fc" id="L597">              new Dimension(layoutArea.width,layoutArea.height) , true, tracks.toArray(new Track[tracks.size()]));</span>
+<span class="nc" id="L598">    } catch (EncoderException | MediaPackageException e) {</span>
+<span class="nc" id="L599">      throw new WorkflowOperationException(&quot;The concat job failed&quot;, e);</span>
+<span class="fc" id="L600">    }</span>
+<span class="pc bpc" id="L601" title="1 of 2 branches missed.">    if (!waitForStatus(concatJob).isSuccess()) {</span>
+<span class="nc" id="L602">      throw new WorkflowOperationException(&quot;The concat job did not complete successfully.&quot;);</span>
+    }
+
+    // Add to mediapackage
+<span class="pc bpc" id="L606" title="1 of 2 branches missed.">    if (concatJob.getPayload().length() &gt; 0) {</span>
+      Track concatTrack;
+      try {
+<span class="fc" id="L609">        concatTrack = (Track) MediaPackageElementParser.getFromXml(concatJob.getPayload());</span>
+<span class="nc" id="L610">      } catch (MediaPackageException e) {</span>
+<span class="nc" id="L611">        throw new WorkflowOperationException(&quot;Could not parse track returned by concat service&quot;, e);</span>
+<span class="fc" id="L612">      }</span>
+<span class="fc" id="L613">      concatTrack.setFlavor(targetPresenterFlavor);</span>
+<span class="fc" id="L614">      concatTrack.setURI(concatTrack.getURI());</span>
+<span class="fc" id="L615">      applyTargetTagsToElement(targetTags, concatTrack);</span>
+
+<span class="fc" id="L617">      mediaPackage.add(concatTrack);</span>
+<span class="fc" id="L618">    } else {</span>
+<span class="nc" id="L619">      throw new WorkflowOperationException(&quot;Concat operation unsuccessful, no payload returned.&quot;);</span>
+    }
+
+    try {
+<span class="fc" id="L623">      workspace.cleanup(mediaPackage.getIdentifier());</span>
+<span class="nc" id="L624">    } catch (IOException e) {</span>
+<span class="nc" id="L625">      throw new WorkflowOperationException(e);</span>
+<span class="fc" id="L626">    }</span>
+
+<span class="fc" id="L628">    final WorkflowOperationResult result = createResult(mediaPackage, WorkflowOperationResult.Action.CONTINUE);</span>
+<span class="fc" id="L629">    logger.debug(&quot;Video Grid operation completed&quot;);</span>
+<span class="fc" id="L630">    return result;</span>
+  }
+
+  /**
+   * Create the description of a section of the final video which can be passed to the video grid service.
+   *
+   * @param layoutArea
+   *          General layout information for the video
+   * @param videoEdl
+   *          The edit decision list for the current cut
+   * @return The section description
+   */
+  private VideoGridSection createSection(LayoutArea layoutArea, EditDecisionListSection videoEdl) {
+<span class="fc" id="L643">    long duration = videoEdl.nextTimeStamp - videoEdl.timeStamp;</span>
+<span class="fc" id="L644">    logger.info(&quot;Cut timeStamp {}, duration {}&quot;, videoEdl.timeStamp, duration);</span>
+
+<span class="fc" id="L646">    List&lt;VideoGridSection.Tile&gt; tiles = videoEdl.areas.stream()</span>
+<span class="fc" id="L647">        .map(video -&gt; new VideoGridSection.Tile(video.getVideo().getIdentifier(), video.aspectRatioWidth,</span>
+            video.aspectRatioHeight, video.startTime))
+<span class="fc" id="L649">        .collect(Collectors.toList());</span>
+
+<span class="fc" id="L651">    return new VideoGridSection(layoutArea.x, layoutArea.y, layoutArea.width, layoutArea.height,</span>
+        layoutArea.bgColor, duration, tiles);
+  }
+
+  /**
+   * Finds and returns the first track matching the given id in a list of tracks
+   * @param trackId
+   *          The id of the track we're looking for
+   * @param tracks
+   *          The collection of tracks we're looking in
+   * @return
+   *          The first track with the given trackId
+   */
+  private Track getTrackByID(String trackId, List&lt;Track&gt; tracks) {
+<span class="fc bfc" id="L665" title="All 2 branches covered.">    for (Track t : tracks) {</span>
+<span class="fc bfc" id="L666" title="All 2 branches covered.">      if (t.getIdentifier().contains(trackId)) {</span>
+<span class="fc" id="L667">        logger.debug(&quot;Track-Id from smil found in Mediapackage ID: &quot; + t.getIdentifier());</span>
+<span class="fc" id="L668">        return t;</span>
+      }
+<span class="fc" id="L670">    }</span>
+<span class="fc" id="L671">    throw new IllegalStateException(&quot;No track matching smil Track-id: &quot; + trackId);</span>
+  }
+
+  /**
+   * Determine the largest dimension of the given list of tracks
+   *
+   * @param tracks
+   *          the list of tracks
+   * @param forceDivisible
+   *          Whether to enforce the track's dimension to be divisible by two
+   * @return the largest dimension from the list of track
+   */
+  private LayoutArea determineDimension(List&lt;Track&gt; tracks, boolean forceDivisible) {
+<span class="fc" id="L684">    Tuple&lt;Track, LayoutArea&gt; trackDimension = getLargestTrack(tracks);</span>
+<span class="pc bpc" id="L685" title="1 of 2 branches missed.">    if (trackDimension == null) {</span>
+<span class="nc" id="L686">      return null;</span>
+    }
+
+<span class="pc bpc" id="L689" title="3 of 6 branches missed.">    if (forceDivisible &amp;&amp; (trackDimension.getB().getHeight() % 2 != 0 || trackDimension.getB().getWidth() % 2 != 0)) {</span>
+<span class="nc" id="L690">      LayoutArea scaledDimension = new LayoutArea((trackDimension.getB().getWidth() / 2) * 2, (trackDimension</span>
+<span class="nc" id="L691">              .getB().getHeight() / 2) * 2);</span>
+<span class="nc" id="L692">      logger.info(&quot;Determined output dimension {} scaled down from {} for track {}&quot;, scaledDimension,</span>
+<span class="nc" id="L693">              trackDimension.getB(), trackDimension.getA());</span>
+<span class="nc" id="L694">      return scaledDimension;</span>
+    } else {
+<span class="fc" id="L696">      logger.info(&quot;Determined output dimension {} for track {}&quot;, trackDimension.getB(), trackDimension.getA());</span>
+<span class="fc" id="L697">      return trackDimension.getB();</span>
+    }
+  }
+
+  /**
+   * Returns the track with the largest resolution from the list of tracks
+   *
+   * @param tracks
+   *          the list of tracks
+   * @return a {@link Tuple} with the largest track and it's dimension
+   */
+  private Tuple&lt;Track, LayoutArea&gt; getLargestTrack(List&lt;Track&gt; tracks) {
+<span class="fc" id="L709">    Track track = null;</span>
+<span class="fc" id="L710">    LayoutArea dimension = null;</span>
+<span class="fc bfc" id="L711" title="All 2 branches covered.">    for (Track t : tracks) {</span>
+<span class="pc bpc" id="L712" title="1 of 2 branches missed.">      if (!t.hasVideo()) {</span>
+<span class="nc" id="L713">        continue;</span>
+      }
+
+<span class="fc" id="L716">      VideoStream[] videoStreams = TrackSupport.byType(t.getStreams(), VideoStream.class);</span>
+<span class="fc" id="L717">      int frameWidth = videoStreams[0].getFrameWidth();</span>
+<span class="fc" id="L718">      int frameHeight = videoStreams[0].getFrameHeight();</span>
+<span class="pc bpc" id="L719" title="3 of 4 branches missed.">      if (dimension == null || (frameWidth * frameHeight) &gt; (dimension.getWidth() * dimension.getHeight())) {</span>
+<span class="fc" id="L720">        dimension = new LayoutArea(frameWidth, frameHeight);</span>
+<span class="fc" id="L721">        track = t;</span>
+      }
+<span class="fc" id="L723">    }</span>
+<span class="pc bpc" id="L724" title="2 of 4 branches missed.">    if (track == null || dimension == null) {</span>
+<span class="nc" id="L725">      return null;</span>
+    }
+
+<span class="fc" id="L728">    return Tuple.tuple(track, dimension);</span>
+  }
+
+  /**
+   * Collects the info for the next section of the final video into an object
+   * @param event
+   *          Event detailing the time a video has become active/inactive
+   * @param activeVideos
+   *          Currently active videos
+   * @return
+   */
+  private EditDecisionListSection createEditDecisionList(
+      StartStopEvent event,
+      HashMap&lt;Track, StartStopEvent&gt; activeVideos
+  ) {
+<span class="fc" id="L743">    EditDecisionListSection nextEdl = new EditDecisionListSection();</span>
+<span class="fc" id="L744">    nextEdl.timeStamp = event.timeStamp;</span>
+
+<span class="fc bfc" id="L746" title="All 2 branches covered.">    for (Map.Entry&lt;Track, StartStopEvent&gt; activeVideo : activeVideos.entrySet()) {</span>
+<span class="fc" id="L747">      nextEdl.areas.add(new VideoInfo(activeVideo.getKey(), event.timeStamp,</span>
+<span class="fc" id="L748">          activeVideo.getValue().videoInfo.aspectRatioHeight,</span>
+<span class="fc" id="L749">          activeVideo.getValue().videoInfo.aspectRatioWidth,</span>
+<span class="fc" id="L750">          event.timeStamp - activeVideo.getValue().timeStamp));</span>
+<span class="fc" id="L751">    }</span>
+
+<span class="fc" id="L753">    return nextEdl;</span>
+  }
+
+  /**
+   * Parses a string detailing a resolution into two integers
+   * @param s
+   *          String of the form &quot;AxB&quot;
+   * @return
+   *          The width and height
+   * @throws IllegalArgumentException
+   */
+  private ImmutablePair&lt;Integer, Integer&gt; getResolution(String s) throws IllegalArgumentException {
+<span class="fc" id="L765">    String[] parts = s.split(&quot;x&quot;);</span>
+<span class="pc bpc" id="L766" title="1 of 2 branches missed.">    if (parts.length != 2) {</span>
+<span class="nc" id="L767">      throw new IllegalArgumentException(format(&quot;Unable to create resolution from \&quot;%s\&quot;&quot;, s));</span>
+    }
+
+<span class="fc" id="L770">    return new ImmutablePair&lt;Integer, Integer&gt;(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));</span>
+  }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.15.202606040825</span></div></body></html>

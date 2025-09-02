@@ -1,0 +1,2515 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang=""><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>IngestServiceImpl.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Opencast :: ingest-service-impl</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.ingest.impl</a> &gt; <span class="el_source">IngestServiceImpl.java</span></div><h1>IngestServiceImpl.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.ingest.impl;
+
+import static org.apache.commons.lang3.StringUtils.isBlank;
+import static org.opencastproject.metadata.dublincore.DublinCore.PROPERTY_IDENTIFIER;
+import static org.opencastproject.metadata.dublincore.DublinCore.PROPERTY_TITLE;
+import static org.opencastproject.security.api.SecurityConstants.GLOBAL_CAPTURE_AGENT_ROLE;
+import static org.opencastproject.util.JobUtil.waitForJob;
+
+import org.opencastproject.authorization.xacml.XACMLParsingException;
+import org.opencastproject.authorization.xacml.XACMLUtils;
+import org.opencastproject.capture.CaptureParameters;
+import org.opencastproject.ingest.api.IngestException;
+import org.opencastproject.ingest.api.IngestService;
+import org.opencastproject.ingest.api.MediaFetchException;
+import org.opencastproject.inspection.api.MediaInspectionService;
+import org.opencastproject.job.api.AbstractJobProducer;
+import org.opencastproject.job.api.Job;
+import org.opencastproject.job.api.Job.Status;
+import org.opencastproject.mediapackage.Attachment;
+import org.opencastproject.mediapackage.Catalog;
+import org.opencastproject.mediapackage.EName;
+import org.opencastproject.mediapackage.MediaPackage;
+import org.opencastproject.mediapackage.MediaPackageBuilderFactory;
+import org.opencastproject.mediapackage.MediaPackageElement;
+import org.opencastproject.mediapackage.MediaPackageElementFlavor;
+import org.opencastproject.mediapackage.MediaPackageElementParser;
+import org.opencastproject.mediapackage.MediaPackageElements;
+import org.opencastproject.mediapackage.MediaPackageException;
+import org.opencastproject.mediapackage.MediaPackageParser;
+import org.opencastproject.mediapackage.MediaPackageSupport;
+import org.opencastproject.mediapackage.Track;
+import org.opencastproject.mediapackage.identifier.IdImpl;
+import org.opencastproject.metadata.dublincore.DCMIPeriod;
+import org.opencastproject.metadata.dublincore.DublinCore;
+import org.opencastproject.metadata.dublincore.DublinCoreCatalog;
+import org.opencastproject.metadata.dublincore.DublinCoreCatalogService;
+import org.opencastproject.metadata.dublincore.DublinCoreValue;
+import org.opencastproject.metadata.dublincore.DublinCores;
+import org.opencastproject.metadata.dublincore.EncodingSchemeUtils;
+import org.opencastproject.metadata.dublincore.Precision;
+import org.opencastproject.scheduler.api.SchedulerException;
+import org.opencastproject.scheduler.api.SchedulerService;
+import org.opencastproject.security.api.AccessControlEntry;
+import org.opencastproject.security.api.AccessControlList;
+import org.opencastproject.security.api.OrganizationDirectoryService;
+import org.opencastproject.security.api.Permissions;
+import org.opencastproject.security.api.SecurityService;
+import org.opencastproject.security.api.TrustedHttpClient;
+import org.opencastproject.security.api.UnauthorizedException;
+import org.opencastproject.security.api.User;
+import org.opencastproject.security.api.UserDirectoryService;
+import org.opencastproject.security.util.SecurityUtil;
+import org.opencastproject.series.api.SeriesException;
+import org.opencastproject.series.api.SeriesService;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.serviceregistry.api.ServiceRegistryException;
+import org.opencastproject.smil.api.util.SmilUtil;
+import org.opencastproject.userdirectory.UserIdRoleProvider;
+import org.opencastproject.util.ConfigurationException;
+import org.opencastproject.util.IoSupport;
+import org.opencastproject.util.LoadUtil;
+import org.opencastproject.util.MimeTypes;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.util.OpencastHosts;
+import org.opencastproject.util.ProgressInputStream;
+import org.opencastproject.util.UrlFetchGuard;
+import org.opencastproject.util.UrlFetchPolicy;
+import org.opencastproject.util.XmlSafeParser;
+import org.opencastproject.util.XmlUtil;
+import org.opencastproject.util.data.functions.Misc;
+import org.opencastproject.workflow.api.WorkflowDatabaseException;
+import org.opencastproject.workflow.api.WorkflowDefinition;
+import org.opencastproject.workflow.api.WorkflowException;
+import org.opencastproject.workflow.api.WorkflowInstance;
+import org.opencastproject.workflow.api.WorkflowService;
+import org.opencastproject.workingfilerepository.api.WorkingFileRepository;
+
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
+import org.apache.commons.io.FilenameUtils;
+import org.apache.commons.io.IOUtils;
+import org.apache.commons.io.input.ProxyInputStream;
+import org.apache.commons.lang3.BooleanUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.cxf.jaxrs.ext.multipart.ContentDisposition;
+import org.apache.hc.client5.http.DnsResolver;
+import org.apache.hc.client5.http.SystemDefaultDnsResolver;
+import org.apache.hc.client5.http.auth.AuthScope;
+import org.apache.hc.client5.http.auth.StandardAuthScheme;
+import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.core5.http.ClassicHttpResponse;
+import org.apache.hc.core5.http.Header;
+import org.apache.hc.core5.http.HttpHeaders;
+import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.HttpStatus;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Deactivate;
+import org.osgi.service.component.annotations.Modified;
+import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.component.annotations.ReferenceCardinality;
+import org.osgi.service.component.annotations.ReferencePolicy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.xml.sax.SAXException;
+
+import java.io.BufferedReader;
+import java.io.Closeable;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+/**
+ * Creates and augments Opencast MediaPackages. Stores media into the Working File Repository.
+ */
+@Component(
+    immediate = true,
+    service = { IngestService.class },
+    property = {
+        &quot;service.description=Ingest Service&quot;
+    }
+)
+public class IngestServiceImpl extends AbstractJobProducer implements IngestService {
+
+  /** The logger */
+<span class="fc" id="L175">  private static final Logger logger = LoggerFactory.getLogger(IngestServiceImpl.class);</span>
+
+  /** The source SMIL name */
+  private static final String PARTIAL_SMIL_NAME = &quot;source_partial.smil&quot;;
+
+  /** The configuration key that defines the default workflow definition */
+  protected static final String WORKFLOW_DEFINITION_DEFAULT = &quot;org.opencastproject.workflow.default.definition&quot;;
+
+  /** The workflow configuration property prefix **/
+  protected static final String WORKFLOW_CONFIGURATION_PREFIX = &quot;org.opencastproject.workflow.config.&quot;;
+
+  /** The key for the legacy mediapackage identifier */
+  public static final String LEGACY_MEDIAPACKAGE_ID_KEY = &quot;org.opencastproject.ingest.legacy.mediapackage.id&quot;;
+
+  public static final String JOB_TYPE = &quot;org.opencastproject.ingest&quot;;
+
+  /** Methods that ingest zips create jobs with this operation type */
+  public static final String INGEST_ZIP = &quot;zip&quot;;
+
+  /** Methods that ingest tracks directly create jobs with this operation type */
+  public static final String INGEST_TRACK = &quot;track&quot;;
+
+  /** Methods that ingest tracks from a URI create jobs with this operation type */
+  public static final String INGEST_TRACK_FROM_URI = &quot;uri-track&quot;;
+
+  /** Methods that ingest attachments directly create jobs with this operation type */
+  public static final String INGEST_ATTACHMENT = &quot;attachment&quot;;
+
+  /** Methods that ingest attachments from a URI create jobs with this operation type */
+  public static final String INGEST_ATTACHMENT_FROM_URI = &quot;uri-attachment&quot;;
+
+  /** Methods that ingest catalogs directly create jobs with this operation type */
+  public static final String INGEST_CATALOG = &quot;catalog&quot;;
+
+  /** Methods that ingest catalogs from a URI create jobs with this operation type */
+  public static final String INGEST_CATALOG_FROM_URI = &quot;uri-catalog&quot;;
+
+  /** The approximate load placed on the system by ingesting a file */
+  public static final float DEFAULT_INGEST_FILE_JOB_LOAD = 0.2f;
+
+  /** The approximate load placed on the system by ingesting a zip file */
+  public static final float DEFAULT_INGEST_ZIP_JOB_LOAD = 0.2f;
+
+  /** The key to look for in the service configuration file to override the {@link DEFAULT_INGEST_FILE_JOB_LOAD} */
+  public static final String FILE_JOB_LOAD_KEY = &quot;job.load.ingest.file&quot;;
+
+  /** The key to look for in the service configuration file to override the {@link DEFAULT_INGEST_ZIP_JOB_LOAD} */
+  public static final String ZIP_JOB_LOAD_KEY = &quot;job.load.ingest.zip&quot;;
+
+  /** The maximum number of redirects followed when fetching a URL supplied by a user */
+  public static final int MAX_FETCH_REDIRECTS = UrlFetchGuard.MAX_REDIRECTS;
+
+  /** The source to download from  */
+  public static final String DOWNLOAD_SOURCE = &quot;org.opencastproject.download.source&quot;;
+
+  /** The user for download from external sources */
+  public static final String DOWNLOAD_USER = &quot;org.opencastproject.download.user&quot;;
+
+  /** The password for download from external sources */
+  public static final String DOWNLOAD_PASSWORD = &quot;org.opencastproject.download.password&quot;;
+
+  /** The authentication method for download from external sources */
+  public static final String DOWNLOAD_AUTH_METHOD = &quot;org.opencastproject.download.auth.method&quot;;
+
+  /** Force basic authentication even if download host does not ask for it */
+  public static final String DOWNLOAD_AUTH_FORCE_BASIC = &quot;org.opencastproject.download.auth.force_basic&quot;;
+
+  /** By default, do not allow event ingest to modify existing series metadata */
+  public static final boolean DEFAULT_ALLOW_SERIES_MODIFICATIONS = false;
+
+  /** The default is to preserve existing Opencast flavors during ingest. */
+  public static final boolean DEFAULT_ALLOW_ONLY_NEW_FLAVORS = true;
+
+  /** The default is not to automatically skip attachments and catalogs from capture agent */
+  public static final boolean DEFAULT_SKIP = false;
+
+  /** The default for force basic authentication even if download host does not ask for it */
+  public static final boolean DEFAULT_DOWNLOAD_AUTH_FORCE_BASIC = false;
+
+  /** The maximum length of filenames ingested by Opencast */
+  public static final int FILENAME_LENGTH_MAX = 75;
+
+  /** Managed Property key to allow Opencast series modification during ingest
+   * Deprecated, the param potentially causes an update chain reaction for all
+   * events associated to that series, for each ingest */
+  @Deprecated
+  public static final String MODIFY_OPENCAST_SERIES_KEY = &quot;org.opencastproject.series.overwrite&quot;;
+
+  /** Managed Property key to allow new flavors of ingested attachments and catalogs
+   * to be added to the existing Opencast mediapackage. But, not catalogs and attachments
+   * that would overwrite existing ones in Opencast.
+   */
+  public static final String ADD_ONLY_NEW_FLAVORS_KEY = &quot;add.only.new.catalogs.attachments.for.existing.events&quot;;
+
+  /** Control if catalogs sent by capture agents for scheduled events are skipped. */
+  public static final String SKIP_CATALOGS_KEY = &quot;skip.catalogs.for.existing.events&quot;;
+
+  /** Control if attachments sent by capture agents for scheduled events are skipped. */
+  public static final String SKIP_ATTACHMENTS_KEY = &quot;skip.attachments.for.existing.events&quot;;
+
+  /** The appendix added to autogenerated CA series. CA series creation deactivated if not configured */
+  private static final String SERIES_APPENDIX = &quot;add.series.to.event.appendix&quot;;
+
+  /** The approximate load placed on the system by ingesting a file */
+<span class="fc" id="L279">  private float ingestFileJobLoad = DEFAULT_INGEST_FILE_JOB_LOAD;</span>
+
+  /** The approximate load placed on the system by ingesting a zip file */
+<span class="fc" id="L282">  private float ingestZipJobLoad = DEFAULT_INGEST_ZIP_JOB_LOAD;</span>
+
+  /**
+   * Decides which addresses may be contacted when fetching a URL supplied by a user. This is not specific to the
+   * ingest service and hence part of the global configuration.
+   */
+<span class="fc" id="L288">  protected UrlFetchPolicy fetchPolicy = UrlFetchPolicy.create(UrlFetchPolicy.DEFAULT_BLOCKED_NETWORKS, &quot;&quot;);</span>
+
+  /**
+   * Resolves a host name to its addresses. This indirection exists so that tests do not depend on name resolution;
+   * production code always uses the system resolver, the way the HTTP client would use it. Note that the HTTP client
+   * hands it internationalized domain names in their Unicode form.
+   */
+<span class="fc" id="L295">  protected UrlFetchGuard.HostResolver hostResolver = SystemDefaultDnsResolver.INSTANCE::resolve;</span>
+
+  /** Opencast's own hosts, which are exempt from the fetch policy */
+<span class="fc" id="L298">  private final OpencastHosts opencastHosts = new OpencastHosts(this::addOpencastAuthorities);</span>
+
+  /** The configuration key of the URL of the download server */
+  private static final String DOWNLOAD_URL_KEY = &quot;org.opencastproject.download.url&quot;;
+
+  /** The path below which the workspace maps the locations of elements to the files of the asset manager */
+  private static final String ASSET_MANAGER_FILES_PATH = &quot;/assets/assets/&quot;;
+
+  /** The URL of the download server, which serves the files Opencast has published */
+<span class="fc" id="L307">  private String downloadUrl = null;</span>
+
+  /** The user for download from external sources */
+<span class="fc" id="L310">  private static String downloadUser = DOWNLOAD_USER;</span>
+
+  /** The password for download from external sources */
+<span class="fc" id="L313">  private static String downloadPassword = DOWNLOAD_PASSWORD;</span>
+
+  /** The authentication method for download from external sources */
+<span class="fc" id="L316">  private static String downloadAuthMethod = DOWNLOAD_AUTH_METHOD;</span>
+
+  /** Force basic authentication even if download host does not ask for it */
+<span class="fc" id="L319">  private static boolean downloadAuthForceBasic = DEFAULT_DOWNLOAD_AUTH_FORCE_BASIC;</span>
+
+  /** The external source dns name */
+<span class="fc" id="L322">  private static String downloadSource = DOWNLOAD_SOURCE;</span>
+
+  /** The workflow service */
+  private WorkflowService workflowService;
+
+  /** The working file repository */
+  private WorkingFileRepository workingFileRepository;
+
+  /** The http client */
+  private TrustedHttpClient httpClient;
+
+  /** The series service */
+  private SeriesService seriesService;
+
+  /** The dublin core service */
+  private DublinCoreCatalogService dublinCoreService;
+
+  /** The opencast service registry */
+  private ServiceRegistry serviceRegistry;
+
+  /** The security service */
+<span class="fc" id="L343">  protected SecurityService securityService = null;</span>
+
+  /** The user directory service */
+<span class="fc" id="L346">  protected UserDirectoryService userDirectoryService = null;</span>
+
+  /** The organization directory service */
+<span class="fc" id="L349">  protected OrganizationDirectoryService organizationDirectoryService = null;</span>
+
+  /** The scheduler service */
+<span class="fc" id="L352">  private SchedulerService schedulerService = null;</span>
+
+  /** The media inspection service */
+<span class="fc" id="L355">  private MediaInspectionService mediaInspectionService = null;</span>
+
+  /** The search index. */
+
+  /** The default workflow identifier, if one is configured */
+  protected String defaultWorkflowDefinionId;
+
+  /** The partial track start time map */
+<span class="fc" id="L363">  private Cache&lt;String, Long&gt; partialTrackStartTimes = CacheBuilder.newBuilder().expireAfterWrite(1, TimeUnit.DAYS)</span>
+<span class="fc" id="L364">          .build();</span>
+
+  /** Option to overwrite matching flavors (e.g. series and episode metadata) on ingest,
+   *  tracks are always taken on ingest */
+<span class="fc" id="L368">  protected boolean isAddOnlyNew = DEFAULT_ALLOW_ONLY_NEW_FLAVORS;</span>
+<span class="fc" id="L369">  protected boolean isAllowModifySeries = DEFAULT_ALLOW_SERIES_MODIFICATIONS;</span>
+
+<span class="fc" id="L371">  private boolean skipCatalogs = DEFAULT_SKIP;</span>
+<span class="fc" id="L372">  private boolean skipAttachments = DEFAULT_SKIP;</span>
+
+  /** Create name appendix for autogenerated CA series */
+<span class="fc" id="L375">  private String createSeriesAppendix = null;</span>
+
+<span class="fc" id="L377">  protected boolean testMode = false;</span>
+
+  /**
+   * Creates a new ingest service instance.
+   */
+  public IngestServiceImpl() {
+<span class="fc" id="L383">    super(JOB_TYPE);</span>
+<span class="fc" id="L384">  }</span>
+
+  /**
+   * OSGI callback for activating this component
+   *
+   * @param cc
+   *          the osgi component context
+   */
+  @Activate
+  public void activate(ComponentContext cc, Map&lt;String, Object&gt; properties) throws ConfigurationException {
+<span class="nc" id="L394">    super.activate(cc);</span>
+<span class="nc" id="L395">    logger.info(&quot;Ingest Service started.&quot;);</span>
+<span class="nc" id="L396">    defaultWorkflowDefinionId = StringUtils.trimToNull(cc.getBundleContext().getProperty(WORKFLOW_DEFINITION_DEFAULT));</span>
+<span class="nc bnc" id="L397" title="All 2 branches missed.">    if (defaultWorkflowDefinionId == null) {</span>
+<span class="nc" id="L398">      defaultWorkflowDefinionId = &quot;schedule-and-upload&quot;;</span>
+    }
+<span class="nc" id="L400">    fetchPolicy = UrlFetchPolicy.fromConfiguration(cc.getBundleContext());</span>
+<span class="nc" id="L401">    downloadUrl = StringUtils.trimToNull(cc.getBundleContext().getProperty(DOWNLOAD_URL_KEY));</span>
+<span class="nc" id="L402">    updated(properties);</span>
+<span class="nc" id="L403">  }</span>
+
+  /**
+   * Callback from OSGi on service deactivation.
+   */
+  @Deactivate
+  public void deactivate() {
+
+<span class="nc" id="L411">  }</span>
+
+  /**
+   * OSGi callback when the configuration is updated.
+   * Retrieve the service configuration, including option to overwrite series
+   *
+   * @param properties
+   *          the configuration properties
+   * @throws ConfigurationException
+   *           if the configuration is invalid
+   */
+  @Modified
+  public void updated(Map&lt;String, Object&gt; properties) throws ConfigurationException {
+
+<span class="fc" id="L425">    downloadAuthMethod = StringUtils.trimToEmpty((String)properties.get(DOWNLOAD_AUTH_METHOD));</span>
+<span class="pc bpc" id="L426" title="2 of 4 branches missed.">    if (!&quot;Digest&quot;.equals(downloadAuthMethod) &amp;&amp; !&quot;Basic&quot;.equals(downloadAuthMethod)) {</span>
+<span class="fc" id="L427">      logger.warn(&quot;Download authentication method is neither Digest nor Basic; setting to Digest&quot;);</span>
+<span class="fc" id="L428">      downloadAuthMethod = &quot;Digest&quot;;</span>
+    }
+<span class="fc" id="L430">    downloadAuthForceBasic = BooleanUtils.toBoolean(Objects.toString(properties.get(DOWNLOAD_AUTH_FORCE_BASIC),</span>
+<span class="fc" id="L431">        BooleanUtils.toStringTrueFalse(DEFAULT_DOWNLOAD_AUTH_FORCE_BASIC)));</span>
+<span class="fc" id="L432">    downloadPassword = StringUtils.trimToEmpty((String)properties.get(DOWNLOAD_PASSWORD));</span>
+<span class="fc" id="L433">    downloadUser = StringUtils.trimToEmpty(((String) properties.get(DOWNLOAD_USER)));</span>
+<span class="fc" id="L434">    downloadSource = StringUtils.trimToEmpty(((String) properties.get(DOWNLOAD_SOURCE)));</span>
+<span class="pc bpc" id="L435" title="1 of 6 branches missed.">    if (!isBlank(downloadSource) &amp;&amp; (isBlank(downloadUser) || isBlank(downloadPassword))) {</span>
+<span class="fc" id="L436">      logger.warn(&quot;Configured ingest download source has no configured user or password; deactivating authenticated&quot;</span>
+          + &quot;download&quot;);
+<span class="fc" id="L438">      downloadSource = &quot;&quot;;</span>
+    }
+
+<span class="fc" id="L441">    skipAttachments = BooleanUtils.toBoolean(Objects.toString(properties.get(SKIP_ATTACHMENTS_KEY),</span>
+<span class="fc" id="L442">            BooleanUtils.toStringTrueFalse(DEFAULT_SKIP)));</span>
+<span class="fc" id="L443">    skipCatalogs = BooleanUtils.toBoolean(Objects.toString(properties.get(SKIP_CATALOGS_KEY),</span>
+<span class="fc" id="L444">            BooleanUtils.toStringTrueFalse(DEFAULT_SKIP)));</span>
+<span class="fc" id="L445">    logger.debug(&quot;Skip attachments sent by agents for scheduled events: {}&quot;, skipAttachments);</span>
+<span class="fc" id="L446">    logger.debug(&quot;Skip metadata catalogs sent by agents for scheduled events: {}&quot;, skipCatalogs);</span>
+
+<span class="fc" id="L448">    ingestFileJobLoad = LoadUtil.getConfiguredLoadValue(properties, FILE_JOB_LOAD_KEY, DEFAULT_INGEST_FILE_JOB_LOAD,</span>
+            serviceRegistry);
+<span class="fc" id="L450">    ingestZipJobLoad = LoadUtil.getConfiguredLoadValue(properties, ZIP_JOB_LOAD_KEY, DEFAULT_INGEST_ZIP_JOB_LOAD,</span>
+            serviceRegistry);
+
+<span class="fc" id="L453">    isAllowModifySeries = BooleanUtils.toBoolean(Objects.toString(properties.get(MODIFY_OPENCAST_SERIES_KEY),</span>
+<span class="fc" id="L454">              BooleanUtils.toStringTrueFalse(DEFAULT_ALLOW_SERIES_MODIFICATIONS)));</span>
+<span class="fc" id="L455">    isAddOnlyNew = BooleanUtils.toBoolean(Objects.toString(properties.get(ADD_ONLY_NEW_FLAVORS_KEY),</span>
+<span class="fc" id="L456">            BooleanUtils.toStringTrueFalse(DEFAULT_ALLOW_ONLY_NEW_FLAVORS)));</span>
+<span class="fc" id="L457">    logger.info(&quot;Only allow new flavored catalogs and attachments on ingest:'{}'&quot;, isAddOnlyNew);</span>
+<span class="fc" id="L458">    logger.info(&quot;Allowing series modification:'{}'&quot;, isAllowModifySeries);</span>
+<span class="fc" id="L459">    createSeriesAppendix = StringUtils.trimToNull(((String) properties.get(SERIES_APPENDIX)));</span>
+<span class="fc" id="L460">  }</span>
+
+  /**
+   * Sets the trusted http client
+   *
+   * @param httpClient
+   *          the http client
+   */
+  @Reference
+  public void setHttpClient(TrustedHttpClient httpClient) {
+<span class="fc" id="L470">    this.httpClient = httpClient;</span>
+<span class="fc" id="L471">  }</span>
+
+  /**
+   * Sets the service registry
+   *
+   * @param serviceRegistry
+   *          the serviceRegistry to set
+   */
+  @Reference
+  public void setServiceRegistry(ServiceRegistry serviceRegistry) {
+<span class="fc" id="L481">    this.serviceRegistry = serviceRegistry;</span>
+<span class="fc" id="L482">  }</span>
+
+  /**
+   * Sets the media inspection service
+   *
+   * @param mediaInspectionService
+   *          the media inspection service to set
+   */
+  @Reference
+  public void setMediaInspectionService(MediaInspectionService mediaInspectionService) {
+<span class="fc" id="L492">    this.mediaInspectionService = mediaInspectionService;</span>
+<span class="fc" id="L493">  }</span>
+
+  public WorkflowInstance addZippedMediaPackage(InputStream zipStream)
+          throws IngestException, IOException, MediaPackageException {
+    try {
+<span class="fc" id="L498">      return addZippedMediaPackage(zipStream, null, null);</span>
+<span class="nc" id="L499">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L500">      throw new IllegalStateException(&quot;A not found exception was thrown without a lookup&quot;);</span>
+    }
+  }
+
+  @Override
+  public WorkflowInstance addZippedMediaPackage(InputStream zipStream, String wd, Map&lt;String, String&gt; workflowConfig)
+          throws MediaPackageException, IOException, IngestException, NotFoundException {
+    try {
+<span class="fc" id="L508">      return addZippedMediaPackage(zipStream, wd, workflowConfig, null);</span>
+<span class="nc" id="L509">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L510">      throw new IllegalStateException(e);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addZippedMediaPackage(java.io.InputStream, java.lang.String,
+   *      java.util.Map, java.lang.Long)
+   */
+  @Override
+  public WorkflowInstance addZippedMediaPackage(InputStream zipStream, String workflowDefinitionId,
+          Map&lt;String, String&gt; workflowConfig, Long workflowInstanceId)
+          throws MediaPackageException, IOException, IngestException, NotFoundException, UnauthorizedException {
+    // Start a job synchronously. We can't keep the open input stream waiting around.
+<span class="fc" id="L525">    Job job = null;</span>
+
+<span class="pc bpc" id="L527" title="1 of 2 branches missed.">    if (StringUtils.isNotBlank(workflowDefinitionId)) {</span>
+      try {
+<span class="nc" id="L529">        workflowService.getWorkflowDefinitionById(workflowDefinitionId);</span>
+<span class="nc" id="L530">      } catch (WorkflowDatabaseException e) {</span>
+<span class="nc" id="L531">        throw new IngestException(e);</span>
+<span class="nc" id="L532">      } catch (NotFoundException nfe) {</span>
+<span class="nc" id="L533">        logger.warn(&quot;Workflow definition {} not found, using default workflow {} instead&quot;, workflowDefinitionId,</span>
+                defaultWorkflowDefinionId);
+<span class="nc" id="L535">        workflowDefinitionId = defaultWorkflowDefinionId;</span>
+<span class="nc" id="L536">      }</span>
+    }
+
+<span class="pc bpc" id="L539" title="1 of 2 branches missed.">    if (workflowInstanceId != null) {</span>
+<span class="nc" id="L540">      logger.warn(&quot;Deprecated method! Ingesting zipped mediapackage with workflow {}&quot;, workflowInstanceId);</span>
+    } else {
+<span class="fc" id="L542">      logger.info(&quot;Ingesting zipped mediapackage&quot;);</span>
+    }
+
+<span class="fc" id="L545">    ZipArchiveInputStream zis = null;</span>
+<span class="fc" id="L546">    SourceInputStream upload = new SourceInputStream(zipStream);</span>
+<span class="fc" id="L547">    Set&lt;String&gt; collectionFilenames = new HashSet&lt;&gt;();</span>
+    try {
+      // We don't need anybody to do the dispatching for us. Therefore we need to make sure that the job is never in
+      // QUEUED state but set it to INSTANTIATED in the beginning and then manually switch it to RUNNING.
+<span class="fc" id="L551">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_ZIP, null, null, false, ingestZipJobLoad);</span>
+<span class="fc" id="L552">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L553">      job = serviceRegistry.updateJob(job);</span>
+
+      // Create the working file target collection for this ingest operation
+<span class="fc" id="L556">      String wfrCollectionId = Long.toString(job.getId());</span>
+
+<span class="fc" id="L558">      zis = new ZipArchiveInputStream(upload);</span>
+      ZipArchiveEntry entry;
+<span class="fc" id="L560">      MediaPackage mp = null;</span>
+<span class="fc" id="L561">      Map&lt;String, URI&gt; uris = new HashMap&lt;&gt;();</span>
+      // Sequential number to append to file names so that, if two files have the same
+      // name, one does not overwrite the other (see MH-9688)
+<span class="fc" id="L564">      int seq = 1;</span>
+      // Folder name to compare with next one to figure out if there's a root folder
+<span class="fc" id="L566">      String folderName = null;</span>
+      // Indicates if zip has a root folder or not, initialized as true
+<span class="fc" id="L568">      boolean hasRootFolder = true;</span>
+      // While there are entries write them to a collection
+<span class="fc bfc" id="L570" title="All 2 branches covered.">      while ((entry = zis.getNextEntry()) != null) {</span>
+        try {
+<span class="pc bpc" id="L572" title="1 of 4 branches missed.">          if (entry.isDirectory() || entry.getName().contains(&quot;__MACOSX&quot;)) {</span>
+<span class="fc" id="L573">            continue;</span>
+          }
+
+<span class="pc bpc" id="L576" title="1 of 4 branches missed.">          if (entry.getName().endsWith(&quot;manifest.xml&quot;) || entry.getName().endsWith(&quot;index.xml&quot;)) {</span>
+            // Build the media package
+<span class="fc" id="L578">            final InputStream is = new ZipEntryInputStream(zis, entry.getSize());</span>
+<span class="fc" id="L579">            mp = MediaPackageParser.getFromXml(IOUtils.toString(is, StandardCharsets.UTF_8));</span>
+<span class="fc" id="L580">          } else {</span>
+<span class="fc" id="L581">            logger.info(&quot;Storing zip entry {}/{} in working file repository collection '{}'&quot;, job.getId(),</span>
+<span class="fc" id="L582">                    entry.getName(), wfrCollectionId);</span>
+            // Since the directory structure is not being mirrored, makes sure the file
+            // name is different than the previous one(s) by adding a sequential number
+<span class="fc" id="L585">            String fileName = FilenameUtils.getBaseName(entry.getName()) + &quot;_&quot; + seq++ + &quot;.&quot;</span>
+<span class="fc" id="L586">                    + FilenameUtils.getExtension(entry.getName());</span>
+<span class="fc" id="L587">            URI contentUri = workingFileRepository.putInCollection(wfrCollectionId, fileName,</span>
+<span class="fc" id="L588">                    new ZipEntryInputStream(zis, entry.getSize()));</span>
+<span class="fc" id="L589">            collectionFilenames.add(fileName);</span>
+            // Key is the zip entry name as it is
+<span class="fc" id="L591">            String key = entry.getName();</span>
+<span class="fc" id="L592">            uris.put(key, contentUri);</span>
+<span class="fc" id="L593">            logger.info(&quot;Zip entry {}/{} stored at {}&quot;, job.getId(), entry.getName(), contentUri);</span>
+            // Figures out if there's a root folder. Does entry name starts with a folder?
+<span class="fc" id="L595">            int pos = entry.getName().indexOf('/');</span>
+<span class="pc bpc" id="L596" title="1 of 2 branches missed.">            if (pos == -1) {</span>
+              // No, we can conclude there's no root folder
+<span class="nc" id="L598">              hasRootFolder = false;</span>
+<span class="pc bpc" id="L599" title="2 of 6 branches missed.">            } else if (hasRootFolder &amp;&amp; folderName != null &amp;&amp; !folderName.equals(entry.getName().substring(0, pos))) {</span>
+              // Folder name different from previous so there's no root folder
+<span class="nc" id="L601">              hasRootFolder = false;</span>
+<span class="fc bfc" id="L602" title="All 2 branches covered.">            } else if (folderName == null) {</span>
+              // Just initialize folder name
+<span class="fc" id="L604">              folderName = entry.getName().substring(0, pos);</span>
+            }
+          }
+<span class="nc" id="L607">        } catch (IOException e) {</span>
+<span class="nc" id="L608">          logger.warn(&quot;Unable to process zip entry {}&quot;, entry.getName(), e);</span>
+<span class="nc" id="L609">          throw e;</span>
+<span class="fc" id="L610">        }</span>
+      }
+
+<span class="pc bpc" id="L613" title="1 of 2 branches missed.">      if (mp == null) {</span>
+<span class="nc" id="L614">        throw new MediaPackageException(&quot;No manifest found in this zip&quot;);</span>
+      }
+
+      // Determine the mediapackage identifier
+<span class="pc bpc" id="L618" title="2 of 4 branches missed.">      if (mp.getIdentifier() == null || isBlank(mp.getIdentifier().toString())) {</span>
+<span class="nc" id="L619">        mp.setIdentifier(IdImpl.fromUUID());</span>
+      }
+
+<span class="fc" id="L622">      String mediaPackageId = mp.getIdentifier().toString();</span>
+
+<span class="fc" id="L624">      logger.info(&quot;Ingesting mediapackage {} is named '{}'&quot;, mediaPackageId, mp.getTitle());</span>
+
+      // Make sure there are tracks in the mediapackage
+<span class="fc bfc" id="L627" title="All 2 branches covered.">      if (mp.getTracks().length == 0) {</span>
+<span class="fc" id="L628">        logger.warn(&quot;Mediapackage {} has no media tracks&quot;, mediaPackageId);</span>
+      }
+
+      // Update the element uris to point to their working file repository location
+<span class="fc bfc" id="L632" title="All 2 branches covered.">      for (MediaPackageElement element : mp.elements()) {</span>
+        // Key has root folder name if there is one
+<span class="pc bpc" id="L634" title="1 of 2 branches missed.">        URI uri = uris.get((hasRootFolder ? folderName + &quot;/&quot; : &quot;&quot;) + element.getURI().toString());</span>
+
+<span class="pc bpc" id="L636" title="1 of 2 branches missed.">        if (uri == null) {</span>
+<span class="nc" id="L637">          throw new MediaPackageException(&quot;Unable to map element name '&quot; + element.getURI() + &quot;' to workspace uri&quot;);</span>
+        }
+<span class="fc" id="L639">        logger.info(&quot;Ingested mediapackage element {}/{} located at {}&quot;, mediaPackageId, element.getIdentifier(), uri);</span>
+<span class="fc" id="L640">        URI dest = workingFileRepository.moveTo(wfrCollectionId, FilenameUtils.getName(uri.toString()), mediaPackageId,</span>
+<span class="fc" id="L641">                element.getIdentifier(), FilenameUtils.getName(element.getURI().toString()));</span>
+<span class="fc" id="L642">        element.setURI(dest);</span>
+<span class="fc" id="L643">      }</span>
+
+      // Now that all elements are in place, start with ingest
+<span class="fc" id="L646">      logger.info(&quot;Initiating processing of ingested mediapackage {}&quot;, mediaPackageId);</span>
+<span class="fc" id="L647">      WorkflowInstance workflowInstance = ingest(mp, workflowDefinitionId, workflowConfig, workflowInstanceId);</span>
+<span class="fc" id="L648">      logger.info(&quot;Ingest of mediapackage {} done&quot;, mediaPackageId);</span>
+<span class="fc" id="L649">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="fc" id="L650">      return workflowInstance;</span>
+<span class="nc" id="L651">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L652">      throw new IngestException(e);</span>
+<span class="nc" id="L653">    } catch (MediaPackageException e) {</span>
+<span class="nc" id="L654">      job.setStatus(Job.Status.FAILED, Job.FailureReason.DATA);</span>
+<span class="nc" id="L655">      throw e;</span>
+<span class="nc" id="L656">    } catch (IllegalArgumentException | UnauthorizedException e) {</span>
+      // The media package has been refused, which is for the caller to tell apart from a failure
+<span class="nc" id="L658">      job.setStatus(Job.Status.FAILED, Job.FailureReason.DATA);</span>
+<span class="nc" id="L659">      throw e;</span>
+<span class="fc" id="L660">    } catch (Exception e) {</span>
+<span class="pc bpc" id="L661" title="1 of 2 branches missed.">      if (upload.readFailed) {</span>
+<span class="fc" id="L662">        job.setStatus(Job.Status.FAILED, Job.FailureReason.DATA);</span>
+      }
+<span class="pc bpc" id="L664" title="1 of 2 branches missed.">      if (e instanceof IngestException) {</span>
+<span class="nc" id="L665">        throw (IngestException) e;</span>
+      }
+<span class="fc" id="L667">      throw new IngestException(e);</span>
+    } finally {
+<span class="fc" id="L669">      IOUtils.closeQuietly(zis);</span>
+<span class="fc" id="L670">      finallyUpdateJob(job);</span>
+<span class="fc bfc" id="L671" title="All 2 branches covered.">      for (String filename : collectionFilenames) {</span>
+<span class="fc" id="L672">        workingFileRepository.deleteFromCollection(Long.toString(job.getId()), filename, true);</span>
+<span class="fc" id="L673">      }</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#createMediaPackage()
+   */
+  @Override
+  public MediaPackage createMediaPackage() throws MediaPackageException, ConfigurationException {
+    MediaPackage mediaPackage;
+    try {
+<span class="fc" id="L686">      mediaPackage = MediaPackageBuilderFactory.newInstance().newMediaPackageBuilder().createNew();</span>
+<span class="nc" id="L687">    } catch (MediaPackageException e) {</span>
+<span class="nc" id="L688">      logger.error(&quot;INGEST:Failed to create media package &quot; + e.getLocalizedMessage());</span>
+<span class="nc" id="L689">      throw e;</span>
+<span class="fc" id="L690">    }</span>
+<span class="fc" id="L691">    mediaPackage.setDate(new Date());</span>
+<span class="fc" id="L692">    logger.info(&quot;Created mediapackage {}&quot;, mediaPackage);</span>
+<span class="fc" id="L693">    return mediaPackage;</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#createMediaPackage()
+   */
+  @Override
+  public MediaPackage createMediaPackage(String mediaPackageId)
+          throws MediaPackageException, ConfigurationException {
+    MediaPackage mediaPackage;
+    try {
+<span class="fc" id="L706">      mediaPackage = MediaPackageBuilderFactory.newInstance().newMediaPackageBuilder()</span>
+<span class="fc" id="L707">              .createNew(new IdImpl(mediaPackageId));</span>
+<span class="nc" id="L708">    } catch (MediaPackageException e) {</span>
+<span class="nc" id="L709">      logger.error(&quot;INGEST:Failed to create media package &quot; + e.getLocalizedMessage());</span>
+<span class="nc" id="L710">      throw e;</span>
+<span class="fc" id="L711">    }</span>
+<span class="fc" id="L712">    mediaPackage.setDate(new Date());</span>
+<span class="fc" id="L713">    logger.info(&quot;Created mediapackage {}&quot;, mediaPackage);</span>
+<span class="fc" id="L714">    return mediaPackage;</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addTrack(java.net.URI,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, String[] ,
+   *      org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addTrack(URI uri, MediaPackageElementFlavor flavor, String[] tags, MediaPackage mediaPackage)
+          throws IOException, IngestException {
+<span class="fc" id="L727">    Job job = null;</span>
+    try {
+<span class="fc" id="L729">      job = serviceRegistry</span>
+<span class="fc" id="L730">              .createJob(</span>
+<span class="fc" id="L731">                      JOB_TYPE, INGEST_TRACK_FROM_URI, Arrays.asList(uri.toString(),</span>
+<span class="fc bfc" id="L732" title="All 2 branches covered.">                              flavor == null ? null : flavor.toString(), MediaPackageParser.getAsXml(mediaPackage)),</span>
+<span class="fc" id="L733">                      null, false, ingestFileJobLoad);</span>
+<span class="fc" id="L734">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L735">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L736">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L737">      logger.info(&quot;Start adding track {} from URL {} on mediapackage {}&quot;, elementId, uri, mediaPackage);</span>
+<span class="fc" id="L738">      URI newUrl = addDownloadToRepo(job, mediaPackage, elementId, uri);</span>
+<span class="fc" id="L739">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Track,</span>
+              flavor);
+<span class="pc bpc" id="L741" title="3 of 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L742">        MediaPackageElement trackElement = mp.getTrack(elementId);</span>
+<span class="nc bnc" id="L743" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L744">          logger.info(&quot;Adding tag: &quot; + tag + &quot; to Element: &quot; + elementId);</span>
+<span class="nc" id="L745">          trackElement.addTag(tag);</span>
+        }
+      }
+
+<span class="fc" id="L749">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="fc" id="L750">      logger.info(&quot;Successful added track {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="fc" id="L751">      return mp;</span>
+<span class="fc" id="L752">    } catch (IOException e) {</span>
+<span class="fc" id="L753">      throw e;</span>
+<span class="nc" id="L754">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L755">      throw new IngestException(e);</span>
+<span class="nc" id="L756">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L757">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L759">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addTrack(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addTrack(InputStream in, String fileName, MediaPackageElementFlavor flavor,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L772">    String[] tags = null;</span>
+<span class="nc" id="L773">    return this.addTrack(in, fileName, flavor, tags, mediaPackage);</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addTrack(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addTrack(InputStream in, String fileName, MediaPackageElementFlavor flavor, String[] tags,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L785">    Job job = null;</span>
+    try {
+<span class="fc" id="L787">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_TRACK, null, null, false, ingestFileJobLoad);</span>
+<span class="fc" id="L788">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L789">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L790">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L791">      logger.info(&quot;Start adding track {} from input stream on mediapackage {}&quot;, elementId, mediaPackage);</span>
+<span class="pc bpc" id="L792" title="1 of 2 branches missed.">      if (fileName.length() &gt; FILENAME_LENGTH_MAX) {</span>
+<span class="nc" id="L793">        final String extension = &quot;.&quot; + FilenameUtils.getExtension(fileName);</span>
+<span class="nc" id="L794">        final int length = Math.max(0, FILENAME_LENGTH_MAX - extension.length());</span>
+<span class="nc" id="L795">        fileName = fileName.substring(0, length) + extension;</span>
+      }
+<span class="nc" id="L797">      URI newUrl = addUploadToRepo(job, mediaPackage, elementId, fileName, in);</span>
+<span class="nc" id="L798">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Track,</span>
+              flavor);
+<span class="nc bnc" id="L800" title="All 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L801">        MediaPackageElement trackElement = mp.getTrack(elementId);</span>
+<span class="nc bnc" id="L802" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L803">          logger.debug(&quot;Adding tag `{}` to element {}&quot;, tag, elementId);</span>
+<span class="nc" id="L804">          trackElement.addTag(tag);</span>
+        }
+      }
+
+<span class="nc" id="L808">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="nc" id="L809">      logger.info(&quot;Successful added track {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="nc" id="L810">      return mp;</span>
+<span class="fc" id="L811">    } catch (IOException e) {</span>
+<span class="fc" id="L812">      throw e;</span>
+<span class="nc" id="L813">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L814">      throw new IngestException(e);</span>
+<span class="nc" id="L815">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L816">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L818">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  @Override
+  public MediaPackage addPartialTrack(URI uri, MediaPackageElementFlavor flavor, long startTime,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L825">    Job job = null;</span>
+    try {
+<span class="fc" id="L827">      job = serviceRegistry.createJob(</span>
+              JOB_TYPE,
+              INGEST_TRACK_FROM_URI,
+<span class="pc bpc" id="L830" title="1 of 2 branches missed.">              Arrays.asList(uri.toString(), flavor == null ? null : flavor.toString(),</span>
+<span class="fc" id="L831">                      MediaPackageParser.getAsXml(mediaPackage)), null, false);</span>
+<span class="fc" id="L832">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L833">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L834">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L835">      logger.info(&quot;Start adding partial track {} from URL {} on mediapackage {}&quot;, elementId, uri, mediaPackage);</span>
+<span class="fc" id="L836">      URI newUrl = addDownloadToRepo(job, mediaPackage, elementId, uri);</span>
+<span class="fc" id="L837">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Track,</span>
+              flavor);
+<span class="fc" id="L839">      job.setStatus(Job.Status.FINISHED);</span>
+      // store startTime
+<span class="fc" id="L841">      partialTrackStartTimes.put(elementId, startTime);</span>
+<span class="fc" id="L842">      logger.debug(&quot;Added start time {} for track {}&quot;, startTime, elementId);</span>
+<span class="fc" id="L843">      logger.info(&quot;Successful added partial track {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="fc" id="L844">      return mp;</span>
+<span class="nc" id="L845">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L846">      throw new IngestException(e);</span>
+<span class="nc" id="L847">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L848">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L850">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  @Override
+  public MediaPackage addPartialTrack(InputStream in, String fileName, MediaPackageElementFlavor flavor, long startTime,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L857">    Job job = null;</span>
+    try {
+<span class="fc" id="L859">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_TRACK, null, null, false);</span>
+<span class="fc" id="L860">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L861">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L862">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L863">      logger.info(&quot;Start adding partial track {} from input stream on mediapackage {}&quot;, elementId, mediaPackage);</span>
+<span class="nc" id="L864">      URI newUrl = addUploadToRepo(job, mediaPackage, elementId, fileName, in);</span>
+<span class="nc" id="L865">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Track,</span>
+              flavor);
+<span class="nc" id="L867">      job.setStatus(Job.Status.FINISHED);</span>
+      // store startTime
+<span class="nc" id="L869">      partialTrackStartTimes.put(elementId, startTime);</span>
+<span class="nc" id="L870">      logger.debug(&quot;Added start time {} for track {}&quot;, startTime, elementId);</span>
+<span class="nc" id="L871">      logger.info(&quot;Successful added partial track {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="nc" id="L872">      return mp;</span>
+<span class="nc" id="L873">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L874">      throw new IngestException(e);</span>
+<span class="nc" id="L875">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L876">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L878">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addCatalog(java.net.URI,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, String[],
+   *      org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addCatalog(URI uri, MediaPackageElementFlavor flavor, String[] tags, MediaPackage mediaPackage)
+          throws IOException, IngestException {
+<span class="fc" id="L892">    Job job = null;</span>
+    try {
+<span class="fc" id="L894">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_CATALOG_FROM_URI,</span>
+<span class="fc" id="L895">              Arrays.asList(uri.toString(), flavor.toString(), MediaPackageParser.getAsXml(mediaPackage)), null, false,</span>
+<span class="fc" id="L896">              ingestFileJobLoad);</span>
+<span class="fc" id="L897">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L898">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L899">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L900">      logger.info(&quot;Start adding catalog {} from URL {} on mediapackage {}&quot;, elementId, uri, mediaPackage);</span>
+<span class="fc" id="L901">      URI newUrl = addDownloadToRepo(job, mediaPackage, elementId, uri);</span>
+<span class="fc" id="L902">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Catalog,</span>
+              flavor);
+<span class="pc bpc" id="L904" title="3 of 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L905">        MediaPackageElement catalogElement = mp.getCatalog(elementId);</span>
+<span class="nc bnc" id="L906" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L907">          logger.info(&quot;Adding tag: &quot; + tag + &quot; to Element: &quot; + elementId);</span>
+<span class="nc" id="L908">          catalogElement.addTag(tag);</span>
+        }
+      }
+<span class="fc" id="L911">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="fc" id="L912">      logger.info(&quot;Successful added catalog {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="fc" id="L913">      return mp;</span>
+<span class="nc" id="L914">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L915">      throw new IngestException(e);</span>
+<span class="nc" id="L916">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L917">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L919">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  /**
+   * Updates the persistent representation of a series based on a potentially modified dublin core document.
+   *
+   * @param mediaPackage
+   *         the media package containing series metadata and ACLs.
+   * @return
+   *         true, if the series is created or overwritten, false if the existing series remains intact.
+   * @throws IOException if the series catalog was not found
+   * @throws IngestException if any other exception was encountered
+   */
+  protected boolean updateSeries(MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L934">    Catalog[] seriesCatalogs = mediaPackage.getCatalogs(MediaPackageElements.SERIES);</span>
+<span class="fc bfc" id="L935" title="All 2 branches covered.">    if (seriesCatalogs.length == 0) {</span>
+<span class="fc" id="L936">      return false;</span>
+<span class="pc bpc" id="L937" title="1 of 2 branches missed.">    } else if (seriesCatalogs.length &gt; 1) {</span>
+<span class="nc" id="L938">      logger.warn(&quot;Mediapackage {} has more than one series dublincore catalogs. Using catalog {} with ID {}.&quot;,</span>
+<span class="nc" id="L939">          mediaPackage.getIdentifier(), seriesCatalogs[0].getURI(), seriesCatalogs[0].getIdentifier());</span>
+    }
+<span class="fc" id="L941">    boolean isUpdated = false;</span>
+<span class="fc" id="L942">    boolean isNew = false;</span>
+<span class="fc" id="L943">    String seriesId = null;</span>
+<span class="fc" id="L944">    try (InputStream in = openElement(mediaPackage, seriesCatalogs[0])) {</span>
+<span class="fc" id="L945">      DublinCoreCatalog dc = dublinCoreService.load(in);</span>
+<span class="fc" id="L946">      seriesId = dc.getFirst(DublinCore.PROPERTY_IDENTIFIER);</span>
+<span class="pc bpc" id="L947" title="1 of 2 branches missed.">      if (seriesId == null) {</span>
+<span class="nc" id="L948">        logger.warn(&quot;Series dublin core document contains no identifier, &quot;</span>
+<span class="nc" id="L949">            + &quot;rejecting ingested series catalog for mediapackage {}.&quot;, mediaPackage.getIdentifier());</span>
+      } else {
+        try {
+          try {
+<span class="fc" id="L953">            seriesService.getSeries(seriesId);</span>
+<span class="pc bpc" id="L954" title="1 of 2 branches missed.">            if (isAllowModifySeries) {</span>
+              // Update existing series
+<span class="nc" id="L956">              seriesService.updateSeries(dc);</span>
+<span class="nc" id="L957">              isUpdated = true;</span>
+<span class="nc" id="L958">              logger.debug(&quot;Ingest is overwriting the existing series {} with the ingested series&quot;, seriesId);</span>
+            } else {
+<span class="fc" id="L960">              logger.debug(&quot;Series {} already exists. Ignoring series catalog from ingest.&quot;, seriesId);</span>
+            }
+<span class="fc" id="L962">          } catch (NotFoundException e) {</span>
+<span class="fc" id="L963">            logger.info(&quot;Creating new series {} with default ACL.&quot;, seriesId);</span>
+<span class="fc" id="L964">            seriesService.updateSeries(dc);</span>
+<span class="fc" id="L965">            isUpdated = true;</span>
+<span class="fc" id="L966">            isNew = true;</span>
+<span class="fc" id="L967">          }</span>
+
+<span class="nc" id="L969">        } catch (Exception e) {</span>
+<span class="nc" id="L970">          throw new IngestException(e);</span>
+<span class="fc" id="L971">        }</span>
+      }
+<span class="fc" id="L973">    } catch (IOException e) {</span>
+<span class="fc" id="L974">      logger.error(&quot;Error updating series from DublinCoreCatalog.}&quot;, e);</span>
+<span class="fc" id="L975">    }</span>
+<span class="fc bfc" id="L976" title="All 2 branches covered.">    if (!isUpdated) {</span>
+<span class="fc" id="L977">      return isUpdated;</span>
+    }
+    // Apply series extended metadata
+<span class="pc bfc" id="L980" title="All 2 branches covered.">    for (MediaPackageElement seriesElement : mediaPackage.getElementsByFlavor(</span>
+<span class="fc" id="L981">        MediaPackageElementFlavor.parseFlavor(&quot;*/series&quot;))) {</span>
+<span class="pc bpc" id="L982" title="1 of 2 branches missed.">      if (MediaPackageElement.Type.Catalog == seriesElement.getElementType()</span>
+<span class="pc bpc" id="L983" title="1 of 2 branches missed.">          &amp;&amp; !MediaPackageElements.SERIES.equals(seriesElement.getFlavor())) {</span>
+<span class="fc" id="L984">        String catalogType = seriesElement.getFlavor().getType();</span>
+<span class="fc" id="L985">        logger.info(&quot;Apply series {} metadata catalog from mediapackage {} to newly created series {}.&quot;,</span>
+<span class="fc" id="L986">            catalogType, mediaPackage.getIdentifier(), seriesId);</span>
+        byte[] data;
+<span class="nc" id="L988">        try (InputStream in = openElement(mediaPackage, seriesElement)) {</span>
+<span class="nc" id="L989">          data = IOUtils.toByteArray(in);</span>
+<span class="fc" id="L990">        } catch (Exception e) {</span>
+<span class="fc" id="L991">          throw new IngestException(&quot;Unable to read series &quot; + catalogType + &quot; metadata catalog for series &quot;</span>
+              + seriesId + &quot;.&quot;, e);
+<span class="nc" id="L993">        }</span>
+        try {
+<span class="nc" id="L995">          seriesService.updateSeriesElement(seriesId, catalogType, data);</span>
+<span class="nc" id="L996">        } catch (SeriesException e) {</span>
+<span class="nc" id="L997">          throw new IngestException(</span>
+              &quot;Unable to update series &quot; + catalogType + &quot; catalog on newly created series &quot; + seriesId + &quot;.&quot;, e);
+<span class="nc" id="L999">        }</span>
+      }
+    }
+<span class="pc bpc" id="L1002" title="1 of 2 branches missed.">    if (isNew) {</span>
+<span class="fc" id="L1003">      logger.info(&quot;Apply series ACL from mediapackage {} to newly created series {}.&quot;,</span>
+<span class="fc" id="L1004">          mediaPackage.getIdentifier(), seriesId);</span>
+<span class="fc" id="L1005">      Attachment[] seriesXacmls = mediaPackage.getAttachments(MediaPackageElements.XACML_POLICY_SERIES);</span>
+<span class="pc bpc" id="L1006" title="1 of 2 branches missed.">      if (seriesXacmls.length &gt; 0) {</span>
+<span class="nc bnc" id="L1007" title="All 2 branches missed.">        if (seriesXacmls.length &gt; 1) {</span>
+<span class="nc" id="L1008">          logger.warn(&quot;Mediapackage {} has more than one series xacml attachments. Using {}.&quot;,</span>
+<span class="nc" id="L1009">              mediaPackage.getIdentifier(), seriesXacmls[0].getURI());</span>
+        }
+<span class="nc" id="L1011">        AccessControlList seriesAcl = null;</span>
+<span class="nc" id="L1012">        try (InputStream in = openElement(mediaPackage, seriesXacmls[0])) {</span>
+<span class="nc" id="L1013">          seriesAcl = XACMLUtils.parseXacml(in);</span>
+<span class="nc" id="L1014">        } catch (XACMLParsingException ex) {</span>
+<span class="nc" id="L1015">          throw new IngestException(&quot;Unable to parse series xacml from mediapackage &quot;</span>
+<span class="nc" id="L1016">              + mediaPackage.getIdentifier() + &quot;.&quot;, ex);</span>
+<span class="nc" id="L1017">        } catch (IOException e) {</span>
+<span class="nc" id="L1018">          logger.error(&quot;Error updating series {} ACL from mediapackage {}.&quot;,</span>
+<span class="nc" id="L1019">              seriesId, mediaPackage.getIdentifier(), e);</span>
+<span class="nc" id="L1020">          throw e;</span>
+<span class="nc" id="L1021">        }</span>
+        try {
+<span class="nc" id="L1023">          seriesService.updateAccessControl(seriesId, seriesAcl);</span>
+<span class="nc" id="L1024">        } catch (Exception e) {</span>
+<span class="nc" id="L1025">          throw new IngestException(&quot;Unable to update series ACL on newly created series &quot; + seriesId + &quot;.&quot;, e);</span>
+<span class="nc" id="L1026">        }</span>
+      }
+    }
+<span class="fc" id="L1029">    return isUpdated;</span>
+  }
+
+  /**
+   * Open the content of an element of a media package which may have been handed in by a user.
+   *
+   * &lt;p&gt;Elements which have been added through the ingest endpoints are stored in the working file repository, and
+   * their location is the one the working file repository gave them. These are read from the working file repository
+   * directly rather than over HTTP, which would require the credentials of the system account. The location of any
+   * other element is under the control of the user and is hence fetched like any other URL a user supplies.
+   *
+   * @throws IOException
+   *           if the element cannot be read
+   */
+  private InputStream openElement(MediaPackage mediaPackage, MediaPackageElement element) throws IOException {
+<span class="fc" id="L1044">    final URI uri = element.getURI();</span>
+<span class="pc bpc" id="L1045" title="1 of 2 branches missed.">    if (uri == null) {</span>
+<span class="nc" id="L1046">      throw new IOException(&quot;Element &quot; + element.getIdentifier() + &quot; has no location&quot;);</span>
+    }
+<span class="fc bfc" id="L1048" title="All 2 branches covered.">    if (isInWorkingFileRepository(mediaPackage, element, uri)) {</span>
+      try {
+<span class="fc" id="L1050">        return workingFileRepository.get(mediaPackage.getIdentifier().toString(), element.getIdentifier());</span>
+<span class="nc" id="L1051">      } catch (NotFoundException e) {</span>
+<span class="nc" id="L1052">        throw new IOException(&quot;Element &quot; + element.getIdentifier() + &quot; is missing from the working file repository&quot;,</span>
+            e);
+      }
+    }
+
+<span class="fc" id="L1057">    final FetchedUrl fetched = fetch(uri, false);</span>
+<span class="fc" id="L1058">    boolean success = false;</span>
+    try {
+<span class="fc" id="L1060">      final int status = fetched.getResponse().getCode();</span>
+<span class="pc bpc" id="L1061" title="1 of 2 branches missed.">      if (status != HttpStatus.SC_OK) {</span>
+<span class="nc" id="L1062">        throw new IOException(uri + &quot; returns http &quot; + status);</span>
+      }
+<span class="fc" id="L1064">      final InputStream content = fetched.getResponse().getEntity().getContent();</span>
+<span class="fc" id="L1065">      success = true;</span>
+<span class="fc" id="L1066">      return new FilterInputStream(content) {</span>
+        @Override
+        public void close() throws IOException {
+          try {
+<span class="fc" id="L1070">            super.close();</span>
+          } finally {
+<span class="fc" id="L1072">            fetched.close();</span>
+          }
+<span class="fc" id="L1074">        }</span>
+      };
+    } finally {
+<span class="pc bpc" id="L1077" title="1 of 2 branches missed.">      if (!success) {</span>
+<span class="nc" id="L1078">        fetched.close();</span>
+      }
+    }
+  }
+
+  /**
+   * Refuse a media package handed in by a user if one of its elements is located at any of Opencast's own files other
+   * than its own.
+   *
+   * &lt;p&gt;The workspace reads files from the working file repository, the asset manager and the download server directly
+   * if their location points there, and the cleanup of a workflow deletes the files of the working file repository
+   * the elements of the media package point at. A media package which names the location of a file of another media
+   * package could hence be used to read and delete that file, without permission to access it. The ingest endpoints
+   * give every element they store a location of its own in the working file repository, so no element handed in by a
+   * user needs any other location on one of Opencast's own hosts.
+   *
+   * &lt;p&gt;Elements located anywhere else are left alone. They are downloaded as any other URL a user supplies.
+   *
+   * @throws IllegalArgumentException
+   *           if an element is located at one of Opencast's own hosts other than its own location in the working file
+   *           repository, or below the path the workspace maps to the files of the asset manager
+   */
+  void checkElementLocations(MediaPackage mediaPackage) {
+<span class="fc bfc" id="L1101" title="All 2 branches covered.">    for (MediaPackageElement element : mediaPackage.getElements()) {</span>
+<span class="fc" id="L1102">      final URI uri = element.getURI();</span>
+<span class="fc bfc" id="L1103" title="All 4 branches covered.">      if (uri == null || isInWorkingFileRepository(mediaPackage, element, uri)) {</span>
+<span class="fc" id="L1104">        continue;</span>
+      }
+<span class="fc bfc" id="L1106" title="All 2 branches covered.">      final HttpHost host = uri.isAbsolute() ? UrlFetchGuard.getTarget(uri) : null;</span>
+      // The workspace maps the files of the asset manager by their path alone, whatever the host
+<span class="fc bfc" id="L1108" title="All 2 branches covered.">      final boolean assetManagerFile = StringUtils.startsWith(uri.getPath(), ASSET_MANAGER_FILES_PATH)</span>
+<span class="pc bpc" id="L1109" title="1 of 2 branches missed.">          || StringUtils.startsWith(uri.getRawPath(), ASSET_MANAGER_FILES_PATH);</span>
+<span class="fc bfc" id="L1110" title="All 6 branches covered.">      if (assetManagerFile || host != null &amp;&amp; opencastHosts.test(host)) {</span>
+<span class="fc" id="L1111">        logger.warn(&quot;Refusing media package {}: element {} is located at {}, which is not its own location&quot;,</span>
+<span class="fc" id="L1112">            mediaPackage.getIdentifier(), element.getIdentifier(), uri);</span>
+<span class="fc" id="L1113">        throw new IllegalArgumentException(String.format(</span>
+            &quot;Element %s is located at %s, which is a location of Opencast other than its own&quot;,
+<span class="fc" id="L1115">            element.getIdentifier(), uri));</span>
+      }
+    }
+<span class="fc" id="L1118">  }</span>
+
+  /**
+   * Host and port of Opencast's own hosts. Apart from the nodes of the cluster and the servers of the organizations,
+   * these are the working file repository and the download server, which may have been given a host name of their
+   * own.
+   */
+  private boolean addOpencastAuthorities(Set&lt;String&gt; hosts) {
+<span class="pc bpc" id="L1126" title="1 of 4 branches missed.">    if (workingFileRepository != null &amp;&amp; workingFileRepository.getBaseUri() != null) {</span>
+<span class="fc" id="L1127">      hosts.add(UrlFetchGuard.getAuthority(workingFileRepository.getBaseUri().toString()));</span>
+    }
+<span class="fc" id="L1129">    hosts.add(UrlFetchGuard.getAuthority(downloadUrl));</span>
+<span class="fc" id="L1130">    return UrlFetchGuard.addOpencastAuthorities(hosts, serviceRegistry, organizationDirectoryService);</span>
+  }
+
+  /**
+   * Whether the location of an element is the one the working file repository gives the element, ie where the ingest
+   * service has stored it.
+   */
+  private boolean isInWorkingFileRepository(MediaPackage mediaPackage, MediaPackageElement element, URI uri) {
+<span class="pc bpc" id="L1138" title="1 of 4 branches missed.">    if (mediaPackage.getIdentifier() == null || element.getIdentifier() == null) {</span>
+<span class="fc" id="L1139">      return false;</span>
+    }
+    try {
+<span class="fc" id="L1142">      final URI stored = workingFileRepository.getURI(mediaPackage.getIdentifier().toString(),</span>
+<span class="fc" id="L1143">          element.getIdentifier(), FilenameUtils.getName(uri.getPath()));</span>
+<span class="fc" id="L1144">      return uri.equals(stored);</span>
+<span class="nc" id="L1145">    } catch (IllegalArgumentException e) {</span>
+<span class="nc" id="L1146">      return false;</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addCatalog(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addCatalog(InputStream in, String fileName, MediaPackageElementFlavor flavor,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="nc" id="L1159">    return addCatalog(in, fileName, flavor, null, mediaPackage);</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addCatalog(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addCatalog(InputStream in, String fileName, MediaPackageElementFlavor flavor, String[] tags,
+          MediaPackage mediaPackage) throws IOException, IngestException, IllegalArgumentException {
+<span class="fc" id="L1171">    Job job = null;</span>
+    try {
+<span class="fc" id="L1173">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_CATALOG, null, null, false, ingestFileJobLoad);</span>
+<span class="fc" id="L1174">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L1175">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L1176">      final String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L1177">      final String mediaPackageId = mediaPackage.getIdentifier().toString();</span>
+<span class="fc" id="L1178">      logger.info(&quot;Start adding catalog {} from input stream on mediapackage {}&quot;, elementId, mediaPackageId);</span>
+<span class="nc" id="L1179">      final URI newUrl = addUploadToRepo(job, mediaPackage, elementId, fileName, in);</span>
+
+      final boolean isJSON;
+<span class="nc" id="L1182">      try (InputStream inputStream = workingFileRepository.get(mediaPackageId, elementId)) {</span>
+<span class="nc" id="L1183">        try (BufferedReader reader  = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {</span>
+          // Exception for current BBB integration and Extron SMP351 which is ingesting a JSON array/object as catalog
+<span class="nc" id="L1185">          int firstChar = reader.read();</span>
+<span class="nc bnc" id="L1186" title="All 4 branches missed.">          isJSON = firstChar == '[' || firstChar == '{';</span>
+        }
+      }
+
+<span class="nc bnc" id="L1190" title="All 2 branches missed.">      if (isJSON) {</span>
+<span class="nc" id="L1191">        logger.warn(&quot;Input catalog seems to be JSON. This is a mistake and will fail in future Opencast versions.&quot;</span>
+            + &quot;You will likely want to ingest this as a media package attachment instead.&quot;);
+      } else {
+        // Verify XML is not corrupted
+        try {
+<span class="nc" id="L1196">          XmlSafeParser.parse(workingFileRepository.get(mediaPackageId, elementId));</span>
+<span class="nc" id="L1197">        } catch (SAXException e) {</span>
+<span class="nc" id="L1198">          workingFileRepository.delete(mediaPackageId, elementId);</span>
+<span class="nc" id="L1199">          throw new IllegalArgumentException(&quot;Catalog XML is invalid&quot;, e);</span>
+<span class="nc" id="L1200">        }</span>
+      }
+<span class="nc" id="L1202">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Catalog,</span>
+              flavor);
+<span class="nc bnc" id="L1204" title="All 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L1205">        MediaPackageElement trackElement = mp.getCatalog(elementId);</span>
+<span class="nc bnc" id="L1206" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L1207">          logger.info(&quot;Adding tag {} to element {}&quot;, tag, elementId);</span>
+<span class="nc" id="L1208">          trackElement.addTag(tag);</span>
+        }
+      }
+
+<span class="nc" id="L1212">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="nc" id="L1213">      logger.info(&quot;Successful added catalog {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="nc" id="L1214">      return mp;</span>
+<span class="nc" id="L1215">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L1216">      throw new IngestException(e);</span>
+<span class="nc" id="L1217">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L1218">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L1220">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addAttachment(java.net.URI,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, String[],
+   *      org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addAttachment(URI uri, MediaPackageElementFlavor flavor, String[] tags, MediaPackage mediaPackage)
+          throws IOException, IngestException {
+<span class="fc" id="L1234">    Job job = null;</span>
+    try {
+<span class="fc" id="L1236">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_ATTACHMENT_FROM_URI,</span>
+<span class="fc" id="L1237">              Arrays.asList(uri.toString(), flavor.toString(), MediaPackageParser.getAsXml(mediaPackage)), null, false,</span>
+<span class="fc" id="L1238">              ingestFileJobLoad);</span>
+<span class="fc" id="L1239">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L1240">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L1241">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L1242">      logger.info(&quot;Start adding attachment {} from URL {} on mediapackage {}&quot;, elementId, uri, mediaPackage);</span>
+<span class="fc" id="L1243">      URI newUrl = addDownloadToRepo(job, mediaPackage, elementId, uri);</span>
+<span class="fc" id="L1244">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Attachment,</span>
+              flavor);
+<span class="pc bpc" id="L1246" title="3 of 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L1247">        MediaPackageElement attachmentElement = mp.getAttachment(elementId);</span>
+<span class="nc bnc" id="L1248" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L1249">          logger.debug(&quot;Adding tag: &quot; + tag + &quot; to Element: &quot; + elementId);</span>
+<span class="nc" id="L1250">          attachmentElement.addTag(tag);</span>
+        }
+      }
+<span class="fc" id="L1253">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="fc" id="L1254">      logger.info(&quot;Successful added attachment {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="fc" id="L1255">      return mp;</span>
+<span class="nc" id="L1256">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L1257">      throw new IngestException(e);</span>
+<span class="nc" id="L1258">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L1259">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L1261">      finallyUpdateJob(job);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addAttachment(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addAttachment(InputStream in, String fileName, MediaPackageElementFlavor flavor, String[] tags,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L1274">    Job job = null;</span>
+    try {
+<span class="fc" id="L1276">      job = serviceRegistry.createJob(JOB_TYPE, INGEST_ATTACHMENT, null, null, false, ingestFileJobLoad);</span>
+<span class="fc" id="L1277">      job.setStatus(Status.RUNNING);</span>
+<span class="fc" id="L1278">      job = serviceRegistry.updateJob(job);</span>
+<span class="fc" id="L1279">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L1280">      logger.info(&quot;Start adding attachment {} from input stream on mediapackage {}&quot;, elementId, mediaPackage);</span>
+<span class="nc" id="L1281">      URI newUrl = addUploadToRepo(job, mediaPackage, elementId, fileName, in);</span>
+<span class="nc" id="L1282">      MediaPackage mp = addContentToMediaPackage(mediaPackage, elementId, newUrl, MediaPackageElement.Type.Attachment,</span>
+              flavor);
+<span class="nc bnc" id="L1284" title="All 4 branches missed.">      if (tags != null &amp;&amp; tags.length &gt; 0) {</span>
+<span class="nc" id="L1285">        MediaPackageElement trackElement = mp.getAttachment(elementId);</span>
+<span class="nc bnc" id="L1286" title="All 2 branches missed.">        for (String tag : tags) {</span>
+<span class="nc" id="L1287">          logger.info(&quot;Adding tag: &quot; + tag + &quot; to Element: &quot; + elementId);</span>
+<span class="nc" id="L1288">          trackElement.addTag(tag);</span>
+        }
+      }
+<span class="nc" id="L1291">      job.setStatus(Job.Status.FINISHED);</span>
+<span class="nc" id="L1292">      logger.info(&quot;Successful added attachment {} on mediapackage {} at URL {}&quot;, elementId, mediaPackage, newUrl);</span>
+<span class="nc" id="L1293">      return mp;</span>
+<span class="nc" id="L1294">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L1295">      throw new IngestException(e);</span>
+<span class="nc" id="L1296">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L1297">      throw new IngestException(&quot;Unable to update ingest job&quot;, e);</span>
+    } finally {
+<span class="fc" id="L1299">      finallyUpdateJob(job);</span>
+    }
+
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#addAttachment(java.io.InputStream, java.lang.String,
+   *      org.opencastproject.mediapackage.MediaPackageElementFlavor, org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public MediaPackage addAttachment(InputStream in, String fileName, MediaPackageElementFlavor flavor,
+          MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L1313">    String[] tags = null;</span>
+<span class="nc" id="L1314">    return addAttachment(in, fileName, flavor, tags, mediaPackage);</span>
+  }
+
+  /**
+   *
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#ingest(org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public WorkflowInstance ingest(MediaPackage mp) throws IngestException {
+    try {
+<span class="fc" id="L1326">      return ingest(mp, null, null, null);</span>
+<span class="nc" id="L1327">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L1328">      throw new IngestException(e);</span>
+<span class="nc" id="L1329">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L1330">      throw new IllegalStateException(e);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#ingest(org.opencastproject.mediapackage.MediaPackage,
+   *      java.lang.String, java.util.Map)
+   */
+  @Override
+  public WorkflowInstance ingest(MediaPackage mp, String wd, Map&lt;String, String&gt; properties)
+          throws IngestException, NotFoundException {
+    try {
+<span class="fc" id="L1344">      return ingest(mp, wd, properties, null);</span>
+<span class="nc" id="L1345">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L1346">      throw new IllegalStateException(e);</span>
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#ingest(org.opencastproject.mediapackage.MediaPackage,
+   *      java.lang.String, java.util.Map, java.lang.Long)
+   */
+  @Override
+  public WorkflowInstance ingest(MediaPackage mp, String workflowDefinitionId, Map&lt;String, String&gt; properties,
+          Long workflowInstanceId) throws IngestException, NotFoundException, UnauthorizedException {
+<span class="fc" id="L1359">    return ingest(mp, null, workflowDefinitionId, properties, workflowInstanceId);</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#ingestWithIdentifier(
+   *      org.opencastproject.mediapackage.MediaPackage, java.lang.String, java.lang.String, java.util.Map)
+   */
+  @Override
+  public WorkflowInstance ingestWithIdentifier(MediaPackage mp, String identifier, String workflowDefinitionId,
+          Map&lt;String, String&gt; properties) throws IngestException, NotFoundException, UnauthorizedException {
+<span class="fc" id="L1371">    return ingest(mp, identifier, workflowDefinitionId, properties, null);</span>
+  }
+
+  private WorkflowInstance ingest(MediaPackage mp, String identifier, String workflowDefinitionId,
+          Map&lt;String, String&gt; properties, Long workflowInstanceId)
+          throws IngestException, NotFoundException, UnauthorizedException {
+    // The media package has been handed in by a user, before anything is merged into it
+<span class="fc" id="L1378">    checkElementLocations(mp);</span>
+
+    // The elements have been stored, and checked, under the identifier the media package had so far. Only now may it
+    // be given another one, as its elements stay where they are.
+<span class="fc bfc" id="L1382" title="All 2 branches covered.">    if (StringUtils.isNotBlank(identifier)) {</span>
+<span class="fc" id="L1383">      mp.setIdentifier(new IdImpl(identifier));</span>
+    }
+
+    // Check for legacy media package id
+<span class="fc" id="L1387">    mp = checkForLegacyMediaPackageId(mp, properties);</span>
+
+    try {
+<span class="fc" id="L1390">      mp = createSmil(mp);</span>
+<span class="nc" id="L1391">    } catch (IOException e) {</span>
+<span class="nc" id="L1392">      throw new IngestException(&quot;Unable to add SMIL Catalog&quot;, e);</span>
+<span class="fc" id="L1393">    }</span>
+
+    try {
+<span class="fc" id="L1396">      updateSeries(mp);</span>
+<span class="nc" id="L1397">    } catch (IOException e) {</span>
+<span class="nc" id="L1398">      throw new IngestException(&quot;Unable to create or update series from mediapackage &quot; + mp.getIdentifier() + &quot;.&quot;, e);</span>
+<span class="fc" id="L1399">    }</span>
+
+    // Done, update the job status and return the created workflow instance
+<span class="pc bpc" id="L1402" title="1 of 2 branches missed.">    if (workflowInstanceId != null) {</span>
+<span class="nc" id="L1403">      logger.warn(</span>
+              &quot;Resuming workflow {} with ingested mediapackage {} is deprecated, skip resuming and start new workflow&quot;,
+              workflowInstanceId, mp);
+    }
+
+<span class="pc bpc" id="L1408" title="1 of 2 branches missed.">    if (workflowDefinitionId == null) {</span>
+<span class="fc" id="L1409">      logger.info(&quot;Starting a new workflow with ingested mediapackage {} based on the default workflow definition '{}'&quot;,</span>
+              mp, defaultWorkflowDefinionId);
+    } else {
+<span class="nc" id="L1412">      logger.info(&quot;Starting a new workflow with ingested mediapackage {} based on workflow definition '{}'&quot;, mp,</span>
+              workflowDefinitionId);
+    }
+
+    try {
+      // Determine the workflow definition
+<span class="fc" id="L1418">      WorkflowDefinition workflowDef = getWorkflowDefinition(workflowDefinitionId, mp);</span>
+
+      // Get the final set of workflow properties
+<span class="fc" id="L1421">      properties = mergeWorkflowConfiguration(properties, mp.getIdentifier().toString());</span>
+
+      // Remove potential workflow configuration prefixes from the workflow properties
+<span class="fc" id="L1424">      properties = removePrefixFromProperties(properties);</span>
+
+      // Merge scheduled mediapackage with ingested
+<span class="fc" id="L1427">      mp = mergeScheduledMediaPackage(mp);</span>
+<span class="pc bpc" id="L1428" title="1 of 2 branches missed.">      if (mp.getSeries() == null) {</span>
+<span class="nc" id="L1429">        mp = checkForCASeries(mp, createSeriesAppendix);</span>
+      }
+
+
+<span class="fc bfc" id="L1433" title="All 2 branches covered.">      if (workflowDef != null) {</span>
+<span class="fc" id="L1434">        logger.info(&quot;Starting new workflow with ingested mediapackage '{}' using the specified template '{}'&quot;,</span>
+<span class="fc" id="L1435">                mp.getIdentifier().toString(), workflowDefinitionId);</span>
+      } else {
+<span class="fc" id="L1437">        logger.info(&quot;Starting new workflow with ingested mediapackage '{}' using the default template '{}'&quot;,</span>
+<span class="fc" id="L1438">                mp.getIdentifier().toString(), defaultWorkflowDefinionId);</span>
+      }
+<span class="fc" id="L1440">      return workflowService.start(workflowDef, mp, properties);</span>
+<span class="nc" id="L1441">    } catch (WorkflowException e) {</span>
+<span class="nc" id="L1442">      throw new IngestException(e);</span>
+    }
+  }
+
+  @Override
+  public void schedule(MediaPackage mediaPackage, String workflowDefinitionID, Map&lt;String, String&gt; properties)
+          throws IllegalStateException, IngestException, NotFoundException, UnauthorizedException, SchedulerException {
+<span class="nc" id="L1449">    checkElementLocations(mediaPackage);</span>
+<span class="nc" id="L1450">    MediaPackageElement[] mediaPackageElements = mediaPackage.getElementsByFlavor(MediaPackageElements.EPISODE);</span>
+<span class="nc bnc" id="L1451" title="All 2 branches missed.">    if (mediaPackageElements.length != 1) {</span>
+<span class="nc" id="L1452">      logger.debug(&quot;There can be only one (and exactly one) episode dublin core catalog: https://youtu.be/_J3VeogFUOs&quot;);</span>
+<span class="nc" id="L1453">      throw new IngestException(&quot;There can be only one (and exactly one) episode dublin core catalog&quot;);</span>
+    }
+    InputStream inputStream;
+    DublinCoreCatalog dublinCoreCatalog;
+    try {
+<span class="nc" id="L1458">      inputStream = workingFileRepository.get(mediaPackage.getIdentifier().toString(),</span>
+<span class="nc" id="L1459">              mediaPackageElements[0].getIdentifier());</span>
+<span class="nc" id="L1460">      dublinCoreCatalog = dublinCoreService.load(inputStream);</span>
+<span class="nc" id="L1461">    } catch (IOException e) {</span>
+<span class="nc" id="L1462">      throw new IngestException(e);</span>
+<span class="nc" id="L1463">    }</span>
+
+<span class="nc" id="L1465">    EName temporal = new EName(DublinCore.TERMS_NS_URI, &quot;temporal&quot;);</span>
+<span class="nc" id="L1466">    List&lt;DublinCoreValue&gt; periods = dublinCoreCatalog.get(temporal);</span>
+<span class="nc bnc" id="L1467" title="All 2 branches missed.">    if (periods.size() != 1) {</span>
+<span class="nc" id="L1468">      logger.debug(&quot;There can be only one (and exactly one) period&quot;);</span>
+<span class="nc" id="L1469">      throw new IngestException(&quot;There can be only one (and exactly one) period&quot;);</span>
+    }
+<span class="nc" id="L1471">    DCMIPeriod period = EncodingSchemeUtils.decodeMandatoryPeriod(periods.get(0));</span>
+<span class="nc bnc" id="L1472" title="All 4 branches missed.">    if (!period.hasStart() || !period.hasEnd()) {</span>
+<span class="nc" id="L1473">      logger.debug(&quot;A scheduled recording needs to have a start and end.&quot;);</span>
+<span class="nc" id="L1474">      throw new IngestException(&quot;A scheduled recording needs to have a start and end.&quot;);</span>
+    }
+<span class="nc" id="L1476">    EName createdEName = new EName(DublinCore.TERMS_NS_URI, &quot;created&quot;);</span>
+<span class="nc" id="L1477">    List&lt;DublinCoreValue&gt; created = dublinCoreCatalog.get(createdEName);</span>
+<span class="nc bnc" id="L1478" title="All 2 branches missed.">    if (created.size() == 0) {</span>
+<span class="nc" id="L1479">      logger.debug(&quot;Created not set&quot;);</span>
+<span class="nc bnc" id="L1480" title="All 2 branches missed.">    } else if (created.size() == 1) {</span>
+<span class="nc" id="L1481">      Date date = EncodingSchemeUtils.decodeMandatoryDate(created.get(0));</span>
+<span class="nc bnc" id="L1482" title="All 2 branches missed.">      if (date.getTime() != period.getStart().getTime()) {</span>
+<span class="nc" id="L1483">        logger.debug(&quot;start and created date differ ({} vs {})&quot;, date.getTime(), period.getStart().getTime());</span>
+<span class="nc" id="L1484">        throw new IngestException(&quot;Temporal start and created date differ&quot;);</span>
+      }
+<span class="nc" id="L1486">    } else {</span>
+<span class="nc" id="L1487">      logger.debug(&quot;There can be only one created date&quot;);</span>
+<span class="nc" id="L1488">      throw new IngestException(&quot;There can be only one created date&quot;);</span>
+    }
+<span class="nc" id="L1490">    String captureAgent = getCaptureAgent(dublinCoreCatalog);</span>
+
+    // Go through properties
+<span class="nc" id="L1493">    Map&lt;String, String&gt; agentProperties = new HashMap&lt;&gt;();</span>
+<span class="nc" id="L1494">    Map&lt;String, String&gt; workflowProperties = new HashMap&lt;&gt;();</span>
+<span class="nc bnc" id="L1495" title="All 2 branches missed.">    for (String key : properties.keySet()) {</span>
+<span class="nc bnc" id="L1496" title="All 2 branches missed.">      if (key.startsWith(&quot;org.opencastproject.workflow.config.&quot;)) {</span>
+<span class="nc" id="L1497">        workflowProperties.put(key, properties.get(key));</span>
+      } else {
+<span class="nc" id="L1499">        agentProperties.put(key, properties.get(key));</span>
+      }
+<span class="nc" id="L1501">    }</span>
+
+    // Remove workflow configuration prefixes from the workflow properties
+<span class="nc" id="L1504">    workflowProperties = removePrefixFromProperties(workflowProperties);</span>
+
+    try {
+<span class="nc" id="L1507">      schedulerService.addEvent(period.getStart(), period.getEnd(), captureAgent, new HashSet&lt;&gt;(), mediaPackage,</span>
+<span class="nc" id="L1508">              workflowProperties, agentProperties, Optional.empty());</span>
+    } finally {
+<span class="nc bnc" id="L1510" title="All 2 branches missed.">      for (MediaPackageElement mediaPackageElement : mediaPackage.getElements()) {</span>
+        try {
+<span class="nc" id="L1512">          workingFileRepository.delete(mediaPackage.getIdentifier().toString(), mediaPackageElement.getIdentifier());</span>
+<span class="nc" id="L1513">        } catch (IOException e) {</span>
+<span class="nc" id="L1514">          logger.warn(&quot;Failed to delete media package element&quot;, e);</span>
+<span class="nc" id="L1515">        }</span>
+      }
+    }
+<span class="nc" id="L1518">  }</span>
+
+  private String getCaptureAgent(DublinCoreCatalog dublinCoreCatalog) throws IngestException {
+    // spatial
+<span class="nc" id="L1522">    EName spatial = new EName(DublinCore.TERMS_NS_URI, &quot;spatial&quot;);</span>
+<span class="nc" id="L1523">    List&lt;DublinCoreValue&gt; captureAgents = dublinCoreCatalog.get(spatial);</span>
+<span class="nc bnc" id="L1524" title="All 2 branches missed.">    if (captureAgents.size() != 1) {</span>
+<span class="nc" id="L1525">      logger.debug(&quot;Exactly one capture agent needs to be set&quot;);</span>
+<span class="nc" id="L1526">      throw new IngestException(&quot;Exactly one capture agent needs to be set&quot;);</span>
+    }
+<span class="nc" id="L1528">    return captureAgents.get(0).getValue();</span>
+  }
+
+  /**
+   * Check whether the mediapackage id is set via the legacy workflow identifier and change the id if existing.
+   *
+   * @param mp
+   *          the mediapackage
+   * @param properties
+   *          the workflow properties
+   * @return the mediapackage
+   */
+  private MediaPackage checkForLegacyMediaPackageId(MediaPackage mp, Map&lt;String, String&gt; properties)
+          throws IngestException {
+<span class="pc bpc" id="L1542" title="1 of 4 branches missed.">    if (properties == null || properties.isEmpty()) {</span>
+<span class="fc" id="L1543">      return mp;</span>
+    }
+
+    try {
+<span class="fc" id="L1547">      String mediaPackageId = properties.get(LEGACY_MEDIAPACKAGE_ID_KEY);</span>
+<span class="pc bpc" id="L1548" title="2 of 4 branches missed.">      if (StringUtils.isNotBlank(mediaPackageId) &amp;&amp; schedulerService != null) {</span>
+<span class="fc" id="L1549">        logger.debug(&quot;Check ingested mediapackage {} for legacy mediapackage identifier {}&quot;,</span>
+<span class="fc" id="L1550">                mp.getIdentifier().toString(), mediaPackageId);</span>
+        try {
+<span class="nc" id="L1552">          schedulerService.getMediaPackage(mp.getIdentifier().toString());</span>
+<span class="nc" id="L1553">          return mp;</span>
+<span class="fc" id="L1554">        } catch (NotFoundException e) {</span>
+<span class="fc" id="L1555">          logger.info(&quot;No scheduler mediapackage found with ingested id {}, try legacy mediapackage id {}&quot;,</span>
+<span class="fc" id="L1556">                  mp.getIdentifier().toString(), mediaPackageId);</span>
+          try {
+<span class="fc" id="L1558">            schedulerService.getMediaPackage(mediaPackageId);</span>
+<span class="fc" id="L1559">            logger.info(&quot;Legacy mediapackage id {} exists, change ingested mediapackage id {} to legacy id&quot;,</span>
+<span class="fc" id="L1560">                    mediaPackageId, mp.getIdentifier().toString());</span>
+<span class="fc" id="L1561">            mp.setIdentifier(new IdImpl(mediaPackageId));</span>
+<span class="fc" id="L1562">            return mp;</span>
+<span class="nc" id="L1563">          } catch (NotFoundException e1) {</span>
+<span class="nc" id="L1564">            logger.info(&quot;No scheduler mediapackage found with legacy mediapackage id {}, skip merging&quot;, mediaPackageId);</span>
+<span class="nc" id="L1565">          } catch (Exception e1) {</span>
+<span class="nc" id="L1566">            logger.error(&quot;Unable to get event mediapackage from scheduler event {}&quot;, mediaPackageId, e);</span>
+<span class="nc" id="L1567">            throw new IngestException(e);</span>
+<span class="nc" id="L1568">          }</span>
+<span class="nc" id="L1569">        } catch (Exception e) {</span>
+<span class="nc" id="L1570">          logger.error(&quot;Unable to get event mediapackage from scheduler event {}&quot;, mp.getIdentifier().toString(), e);</span>
+<span class="nc" id="L1571">          throw new IngestException(e);</span>
+<span class="nc" id="L1572">        }</span>
+      }
+<span class="nc" id="L1574">      return mp;</span>
+    } finally {
+<span class="fc" id="L1576">      properties.remove(LEGACY_MEDIAPACKAGE_ID_KEY);</span>
+    }
+  }
+
+  private Map&lt;String, String&gt; mergeWorkflowConfiguration(Map&lt;String, String&gt; properties, String mediaPackageId) {
+<span class="pc bpc" id="L1581" title="2 of 4 branches missed.">    if (isBlank(mediaPackageId) || schedulerService == null) {</span>
+<span class="nc" id="L1582">      return properties;</span>
+    }
+
+<span class="fc" id="L1585">    HashMap&lt;String, String&gt; mergedProperties = new HashMap&lt;&gt;();</span>
+
+    try {
+<span class="fc" id="L1588">      Map&lt;String, String&gt; recordingProperties = schedulerService.getCaptureAgentConfiguration(mediaPackageId);</span>
+<span class="fc" id="L1589">      logger.debug(&quot;Restoring workflow properties from scheduler event {}&quot;, mediaPackageId);</span>
+<span class="fc" id="L1590">      mergedProperties.putAll(recordingProperties);</span>
+<span class="nc" id="L1591">    } catch (SchedulerException e) {</span>
+<span class="nc" id="L1592">      logger.warn(&quot;Unable to get workflow properties from scheduler event {}&quot;, mediaPackageId, e);</span>
+<span class="nc" id="L1593">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L1594">      logger.info(&quot;No capture event found for id {}&quot;, mediaPackageId);</span>
+<span class="nc" id="L1595">    } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L1596">      throw new IllegalStateException(e);</span>
+<span class="pc" id="L1597">    }</span>
+
+<span class="fc bfc" id="L1599" title="All 2 branches covered.">    if (properties != null) {</span>
+      // Merge the properties, this must be after adding the recording properties
+<span class="fc" id="L1601">      logger.debug(&quot;Merge workflow properties with the one from the scheduler event {}&quot;, mediaPackageId);</span>
+<span class="fc" id="L1602">      mergedProperties.putAll(properties);</span>
+    }
+
+<span class="fc" id="L1605">    return mergedProperties;</span>
+  }
+
+  /**
+   * Merges the ingested mediapackage with the scheduled mediapackage. The ingested mediapackage takes precedence over
+   * the scheduled mediapackage.
+   *
+   * @param mp
+   *          the ingested mediapackage
+   * @return the merged mediapackage
+   */
+  private MediaPackage mergeScheduledMediaPackage(MediaPackage mp) throws IngestException {
+<span class="pc bpc" id="L1617" title="1 of 2 branches missed.">    if (schedulerService == null) {</span>
+<span class="nc" id="L1618">      logger.warn(&quot;No scheduler service available to merge mediapackage!&quot;);</span>
+<span class="nc" id="L1619">      return mp;</span>
+    }
+
+    try {
+<span class="fc" id="L1623">      MediaPackage scheduledMp = schedulerService.getMediaPackage(mp.getIdentifier().toString());</span>
+<span class="fc" id="L1624">      logger.info(&quot;Found matching scheduled event for id '{}', merging mediapackage...&quot;, mp.getIdentifier().toString());</span>
+<span class="fc" id="L1625">      mergeMediaPackageElements(mp, scheduledMp);</span>
+<span class="fc" id="L1626">      mergeMediaPackageMetadata(mp, scheduledMp);</span>
+<span class="fc" id="L1627">      return mp;</span>
+<span class="fc" id="L1628">    } catch (NotFoundException e) {</span>
+<span class="fc" id="L1629">      logger.debug(&quot;No scheduler mediapackage found with id {}, skip merging&quot;, mp.getIdentifier());</span>
+<span class="fc" id="L1630">      return mp;</span>
+<span class="nc" id="L1631">    } catch (Exception e) {</span>
+<span class="nc" id="L1632">      throw new IngestException(String.format(&quot;Unable to get event media package from scheduler event %s&quot;,</span>
+<span class="nc" id="L1633">              mp.getIdentifier()), e);</span>
+    }
+  }
+
+  /**
+   * Merge different elements from capture agent ingesting mp and Asset manager. Overwrite or replace same flavored
+   * elements depending on the Ingest Service overwrite configuration. Ignore publications (i.e. live publication
+   * channel from Asset Manager) Always keep tracks from the capture agent.
+   *
+   * @param mp
+   *          the medipackage being ingested from the Capture Agent
+   * @param scheduledMp
+   *          the mediapckage that was schedule and managed by the Asset Manager
+   */
+  private void mergeMediaPackageElements(MediaPackage mp, MediaPackage scheduledMp) {
+    // drop catalogs sent by the capture agent in favor of Opencast's own metadata
+<span class="fc bfc" id="L1649" title="All 2 branches covered.">    if (skipCatalogs) {</span>
+<span class="fc bfc" id="L1650" title="All 2 branches covered.">      for (MediaPackageElement element : mp.getCatalogs()) {</span>
+<span class="pc bpc" id="L1651" title="1 of 2 branches missed.">        if (!element.getFlavor().equals(MediaPackageElements.SMIL)) {</span>
+<span class="fc" id="L1652">          mp.remove(element);</span>
+        }
+      }
+    }
+
+    // drop attachments the capture agent sent us in favor of Opencast's attachments
+    // e.g. prevent capture agents from modifying security rules of schedules events
+<span class="fc bfc" id="L1659" title="All 2 branches covered.">    if (skipAttachments) {</span>
+<span class="fc bfc" id="L1660" title="All 2 branches covered.">      for (MediaPackageElement element : mp.getAttachments()) {</span>
+<span class="fc" id="L1661">        mp.remove(element);</span>
+      }
+    }
+
+<span class="fc bfc" id="L1665" title="All 2 branches covered.">    for (MediaPackageElement element : scheduledMp.getElements()) {</span>
+<span class="fc bfc" id="L1666" title="All 2 branches covered.">      if (MediaPackageElement.Type.Publication.equals(element.getElementType())) {</span>
+        // The Asset managed media package may have a publication element for a live event, if retract live has not
+        // run yet.
+        // Publications do not have flavors and are never part of the mediapackage from the capture agent.
+        // Therefore, ignore publication element because it is removed when the recorded media is published and causes
+        // complications (on short media) if added.
+<span class="fc" id="L1672">        logger.debug(&quot;Ignoring {}, not adding to ingested mediapackage {}&quot;, MediaPackageElement.Type.Publication, mp);</span>
+<span class="fc" id="L1673">        continue;</span>
+<span class="fc bfc" id="L1674" title="All 2 branches covered.">      } else if (mp.getElementsByFlavor(element.getFlavor()).length &gt; 0) {</span>
+        // The default is to overwrite matching flavored elements in the Asset managed mediapackage (e.g. catalogs)
+        // If isOverwrite is true, changes made from the CA overwrite (update/revert) changes made from the Admin UI.
+        // If isOverwrite is false, changes made from the CA do not overwrite (update/revert) changes made from the
+        // Admin UI.
+        // regardless of overwrite, always keep new ingested tracks.
+<span class="fc bfc" id="L1680" title="All 4 branches covered.">        if (!isAddOnlyNew || MediaPackageElement.Type.Track.equals(element.getElementType())) {</span>
+          // Allow updates made from the Capture Agent to overwrite existing metadata in Opencast
+<span class="fc" id="L1682">          logger.info(</span>
+                  &quot;Omitting Opencast (Asset Managed) element '{}', replacing with ingested element of same flavor '{}'&quot;,
+                  element,
+<span class="fc" id="L1685">                  element.getFlavor());</span>
+<span class="fc" id="L1686">          continue;</span>
+        }
+        // Remove flavored element from ingested mp and replaced it with maching element from Asset Managed
+        // mediapackage.
+        // This protects updates made from the admin UI during an event capture from being reverted by artifacts from
+        // the ingested CA.
+<span class="fc bfc" id="L1692" title="All 2 branches covered.">        for (MediaPackageElement el : mp.getElementsByFlavor(element.getFlavor())) {</span>
+<span class="fc" id="L1693">          logger.info(&quot;Omitting ingested element '{}' {}, keeping existing (Asset Managed) element of same flavor '{}'&quot;,</span>
+<span class="fc" id="L1694">              el, el.getURI(), element.getFlavor());</span>
+<span class="fc" id="L1695">          mp.remove(el);</span>
+        }
+      }
+<span class="fc" id="L1698">      logger.info(&quot;Adding element {} from scheduled (Asset Managed) event '{}' into ingested mediapackage&quot;,</span>
+          element, mp);
+<span class="fc" id="L1700">      mp.add(element);</span>
+    }
+<span class="fc" id="L1702">  }</span>
+
+  /**
+   *
+   * The previous OC behaviour is for metadata in the ingested mediapackage to be updated by the
+   * Asset Managed metadata *only* when the field is blank on the ingested mediapackage.
+   * However, that field may have been intentionally emptied by
+   * removing its value from the Capture Agent UI (e.g. Galicaster)
+   *
+   * If isOverwrite is true, metadata values in the ingest mediapackage overwrite Asset Managed metadata.
+   * If isOverwrite is false, Asset Managed metadata is preserved.
+   *
+   * @param mp,
+   *          the inbound ingested mp
+   * @param scheduledMp,
+   *          the existing scheduled mp
+   */
+  private void mergeMediaPackageMetadata(MediaPackage mp, MediaPackage scheduledMp) {
+    // Merge media package fields depending on overwrite setting
+<span class="fc bfc" id="L1721" title="All 6 branches covered.">    boolean noOverwrite = (isAddOnlyNew &amp;&amp; !skipCatalogs) || skipCatalogs;</span>
+<span class="pc bpc" id="L1722" title="1 of 4 branches missed.">    if ((mp.getDate() == null) || noOverwrite) {</span>
+<span class="fc" id="L1723">      mp.setDate(scheduledMp.getDate());</span>
+    }
+<span class="fc bfc" id="L1725" title="All 4 branches covered.">    if (isBlank(mp.getLicense()) || noOverwrite) {</span>
+<span class="fc" id="L1726">      mp.setLicense(scheduledMp.getLicense());</span>
+    }
+<span class="fc bfc" id="L1728" title="All 4 branches covered.">    if (isBlank(mp.getSeries()) || noOverwrite) {</span>
+<span class="fc" id="L1729">      mp.setSeries(scheduledMp.getSeries());</span>
+    }
+<span class="fc bfc" id="L1731" title="All 4 branches covered.">    if (isBlank(mp.getSeriesTitle()) || noOverwrite) {</span>
+<span class="fc" id="L1732">      mp.setSeriesTitle(scheduledMp.getSeriesTitle());</span>
+    }
+<span class="fc bfc" id="L1734" title="All 4 branches covered.">    if (isBlank(mp.getTitle()) || noOverwrite) {</span>
+<span class="fc" id="L1735">      mp.setTitle(scheduledMp.getTitle());</span>
+    }
+
+<span class="fc bfc" id="L1738" title="All 4 branches covered.">    if (mp.getSubjects().length &lt;= 0 || noOverwrite) {</span>
+<span class="fc" id="L1739">      Arrays.stream(mp.getSubjects()).forEach(mp::removeSubject);</span>
+<span class="fc bfc" id="L1740" title="All 2 branches covered.">      for (String subject : scheduledMp.getSubjects()) {</span>
+<span class="fc" id="L1741">        mp.addSubject(subject);</span>
+      }
+    }
+<span class="pc bpc" id="L1744" title="1 of 4 branches missed.">    if (noOverwrite || mp.getContributors().length == 0) {</span>
+<span class="fc" id="L1745">      Arrays.stream(mp.getContributors()).forEach(mp::removeContributor);</span>
+<span class="fc bfc" id="L1746" title="All 2 branches covered.">      for (String contributor : scheduledMp.getContributors()) {</span>
+<span class="fc" id="L1747">        mp.addContributor(contributor);</span>
+      }
+    }
+<span class="pc bpc" id="L1750" title="1 of 4 branches missed.">    if (noOverwrite || mp.getCreators().length == 0) {</span>
+<span class="fc" id="L1751">      Arrays.stream(mp.getCreators()).forEach(mp::removeCreator);</span>
+<span class="fc bfc" id="L1752" title="All 2 branches covered.">      for (String creator : scheduledMp.getCreators()) {</span>
+<span class="fc" id="L1753">        mp.addCreator(creator);</span>
+      }
+    }
+<span class="fc" id="L1756">  }</span>
+
+  /**
+   * Removes the workflow configuration file prefix from all properties in a map.
+   *
+   * @param properties
+   *          The properties to remove the prefixes from
+   * @return A Map with the same collection of properties without the prefix
+   */
+  private Map&lt;String, String&gt; removePrefixFromProperties(Map&lt;String, String&gt; properties) {
+<span class="fc" id="L1766">    Map&lt;String, String&gt; fixedProperties = new HashMap&lt;&gt;();</span>
+<span class="pc bpc" id="L1767" title="1 of 2 branches missed.">    if (properties != null) {</span>
+<span class="fc bfc" id="L1768" title="All 2 branches covered.">      for (Entry&lt;String, String&gt; entry : properties.entrySet()) {</span>
+<span class="pc bpc" id="L1769" title="1 of 2 branches missed.">        if (entry.getKey().startsWith(WORKFLOW_CONFIGURATION_PREFIX)) {</span>
+<span class="nc" id="L1770">          logger.debug(&quot;Removing prefix from key '&quot; + entry.getKey() + &quot; with value '&quot; + entry.getValue() + &quot;'&quot;);</span>
+<span class="nc" id="L1771">          fixedProperties.put(entry.getKey().replace(WORKFLOW_CONFIGURATION_PREFIX, &quot;&quot;), entry.getValue());</span>
+        } else {
+<span class="fc" id="L1773">          fixedProperties.put(entry.getKey(), entry.getValue());</span>
+        }
+<span class="fc" id="L1775">      }</span>
+    }
+<span class="fc" id="L1777">    return fixedProperties;</span>
+  }
+
+  private WorkflowDefinition getWorkflowDefinition(String workflowDefinitionID, MediaPackage mediapackage)
+          throws NotFoundException, WorkflowDatabaseException, IngestException {
+    // If the workflow definition and instance ID are null, use the default, or throw if there is none
+<span class="pc bpc" id="L1783" title="1 of 2 branches missed.">    if (isBlank(workflowDefinitionID)) {</span>
+<span class="fc" id="L1784">      String mediaPackageId = mediapackage.getIdentifier().toString();</span>
+<span class="pc bpc" id="L1785" title="1 of 2 branches missed.">      if (schedulerService != null) {</span>
+<span class="fc" id="L1786">        logger.info(&quot;Determining workflow template for ingested mediapckage {} from capture event {}&quot;, mediapackage,</span>
+                mediaPackageId);
+        try {
+<span class="fc" id="L1789">          Map&lt;String, String&gt; recordingProperties = schedulerService.getCaptureAgentConfiguration(mediaPackageId);</span>
+<span class="fc" id="L1790">          workflowDefinitionID = recordingProperties.get(CaptureParameters.INGEST_WORKFLOW_DEFINITION);</span>
+<span class="pc bpc" id="L1791" title="1 of 2 branches missed.">          if (isBlank(workflowDefinitionID)) {</span>
+<span class="nc" id="L1792">            workflowDefinitionID = defaultWorkflowDefinionId;</span>
+<span class="nc" id="L1793">            logger.debug(&quot;No workflow set. Falling back to default.&quot;);</span>
+          }
+<span class="pc bpc" id="L1795" title="1 of 2 branches missed.">          if (isBlank(workflowDefinitionID)) {</span>
+<span class="nc" id="L1796">            throw new IngestException(&quot;No value found for key '&quot; + CaptureParameters.INGEST_WORKFLOW_DEFINITION</span>
+                    + &quot;' from capture event configuration of scheduler event '&quot; + mediaPackageId + &quot;'&quot;);
+          }
+<span class="fc" id="L1799">          logger.info(&quot;Ingested event {} will be processed using workflow '{}'&quot;, mediapackage, workflowDefinitionID);</span>
+<span class="nc" id="L1800">        } catch (NotFoundException e) {</span>
+<span class="nc" id="L1801">          logger.warn(&quot;Specified capture event {} was not found&quot;, mediaPackageId);</span>
+<span class="nc" id="L1802">        } catch (UnauthorizedException e) {</span>
+<span class="nc" id="L1803">          throw new IllegalStateException(e);</span>
+<span class="nc" id="L1804">        } catch (SchedulerException e) {</span>
+<span class="nc" id="L1805">          logger.warn(&quot;Unable to get the workflow definition id from scheduler event {}&quot;, mediaPackageId, e);</span>
+<span class="nc" id="L1806">          throw new IngestException(e);</span>
+<span class="pc" id="L1807">        }</span>
+      } else {
+<span class="nc" id="L1809">        logger.warn(</span>
+                &quot;Scheduler service not bound, unable to determine the workflow template to use for ingested &quot;
+                    + &quot;mediapackage {}&quot;, mediapackage);
+      }
+
+<span class="fc" id="L1814">    } else {</span>
+<span class="nc" id="L1815">      logger.info(&quot;Ingested mediapackage {} is processed using workflow template '{}', specified during ingest&quot;,</span>
+              mediapackage, workflowDefinitionID);
+    }
+
+    // Use the default workflow definition if nothing was determined
+<span class="pc bpc" id="L1820" title="3 of 4 branches missed.">    if (isBlank(workflowDefinitionID) &amp;&amp; defaultWorkflowDefinionId != null) {</span>
+<span class="nc" id="L1821">      logger.info(&quot;Using default workflow definition '{}' to process ingested mediapackage {}&quot;,</span>
+              defaultWorkflowDefinionId, mediapackage);
+<span class="nc" id="L1823">      workflowDefinitionID = defaultWorkflowDefinionId;</span>
+    }
+
+    // Check if the workflow definition is valid
+<span class="pc bpc" id="L1827" title="2 of 4 branches missed.">    if (StringUtils.isNotBlank(workflowDefinitionID) &amp;&amp; StringUtils.isNotBlank(defaultWorkflowDefinionId)) {</span>
+      try {
+<span class="fc" id="L1829">        workflowService.getWorkflowDefinitionById(workflowDefinitionID);</span>
+<span class="nc" id="L1830">      } catch (WorkflowDatabaseException e) {</span>
+<span class="nc" id="L1831">        throw new IngestException(e);</span>
+<span class="nc" id="L1832">      } catch (NotFoundException nfe) {</span>
+<span class="nc" id="L1833">        logger.warn(&quot;Workflow definition {} not found, using default workflow {} instead&quot;, workflowDefinitionID,</span>
+                defaultWorkflowDefinionId);
+<span class="nc" id="L1835">        workflowDefinitionID = defaultWorkflowDefinionId;</span>
+<span class="fc" id="L1836">      }</span>
+    }
+
+    // Have we been able to find a workflow definition id?
+<span class="pc bpc" id="L1840" title="1 of 2 branches missed.">    if (isBlank(workflowDefinitionID)) {</span>
+<span class="nc" id="L1841">      throw new IllegalStateException(&quot;Can not ingest a workflow without a workflow definition or an existing &quot;</span>
+          + &quot;instance. No default definition is specified&quot;);
+    }
+
+    // Let's make sure the workflow definition exists
+<span class="fc" id="L1846">    return workflowService.getWorkflowDefinitionById(workflowDefinitionID);</span>
+  }
+
+  /**
+   *
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.ingest.api.IngestService#discardMediaPackage(
+   *      org.opencastproject.mediapackage.MediaPackage)
+   */
+  @Override
+  public void discardMediaPackage(MediaPackage mp) throws IOException {
+<span class="nc" id="L1858">    String mediaPackageId = mp.getIdentifier().toString();</span>
+<span class="nc bnc" id="L1859" title="All 2 branches missed.">    for (MediaPackageElement element : mp.getElements()) {</span>
+<span class="nc bnc" id="L1860" title="All 2 branches missed.">      if (!workingFileRepository.delete(mediaPackageId, element.getIdentifier())) {</span>
+<span class="nc" id="L1861">        logger.warn(&quot;Unable to find (and hence, delete), this mediapackage element&quot;);</span>
+      }
+    }
+<span class="nc" id="L1864">    logger.info(&quot;Successfully discarded media package {}&quot;, mp);</span>
+<span class="nc" id="L1865">  }</span>
+
+  /**
+   * Downloads content from a URI specified by a client and stores it in the working file repository.
+   *
+   * If the content cannot be fetched, the client is to blame, e.g. because it specified a host which is not reachable.
+   * That is no reason to consider this service unhealthy, so the job is marked as failed because of its data.
+   */
+  private URI addDownloadToRepo(Job job, MediaPackage mp, String elementId, URI uri) throws IOException {
+    try {
+<span class="fc" id="L1875">      return addContentToRepo(mp, elementId, uri);</span>
+<span class="fc" id="L1876">    } catch (MediaFetchException e) {</span>
+<span class="fc" id="L1877">      job.setStatus(Job.Status.FAILED, Job.FailureReason.DATA);</span>
+<span class="fc" id="L1878">      throw e;</span>
+    }
+  }
+
+  /**
+   * Downloads content from a URI and stores it in the working file repository.
+   *
+   * @throws MediaFetchException
+   *           if the content cannot be fetched from the URI
+   * @throws IOException
+   *           if storing the content fails
+   */
+  protected URI addContentToRepo(MediaPackage mp, String elementId, URI uri) throws IOException {
+<span class="fc" id="L1891">    InputStream in = null;</span>
+<span class="fc" id="L1892">    FetchedUrl fetched = null;</span>
+    try {
+      // Reading from the local filesystem is allowed in test mode only (ie, to allow arbitrary file:// access)
+<span class="fc bfc" id="L1895" title="All 4 branches covered.">      if (testMode &amp;&amp; &quot;file&quot;.equalsIgnoreCase(uri.getScheme())) {</span>
+        try {
+<span class="fc" id="L1897">          in = uri.toURL().openStream();</span>
+<span class="nc" id="L1898">        } catch (IOException e) {</span>
+<span class="nc" id="L1899">          throw new MediaFetchException(uri, e);</span>
+<span class="fc" id="L1900">        }</span>
+      } else {
+        try {
+<span class="fc" id="L1903">          fetched = fetch(uri, true);</span>
+<span class="fc" id="L1904">        } catch (IOException e) {</span>
+          // The URL may not be fetched, or fetching it failed. Either way that is a problem of the request.
+<span class="fc" id="L1906">          throw new MediaFetchException(uri, e);</span>
+<span class="fc" id="L1907">        }</span>
+<span class="fc" id="L1908">        int httpStatusCode = fetched.getResponse().getCode();</span>
+<span class="fc bfc" id="L1909" title="All 2 branches covered.">        if (httpStatusCode != 200) {</span>
+<span class="fc" id="L1910">          throw new MediaFetchException(uri, &quot;Server responded with HTTP status &quot; + httpStatusCode, null);</span>
+        }
+        try {
+<span class="fc" id="L1913">          in = fetched.getResponse().getEntity().getContent();</span>
+<span class="nc" id="L1914">        } catch (IOException e) {</span>
+<span class="nc" id="L1915">          throw new MediaFetchException(uri, e);</span>
+<span class="fc" id="L1916">        }</span>
+      }
+<span class="fc" id="L1918">      String fileName = FilenameUtils.getName(uri.getPath());</span>
+<span class="fc bfc" id="L1919" title="All 2 branches covered.">      if (isBlank(FilenameUtils.getExtension(fileName))) {</span>
+<span class="fc bfc" id="L1920" title="All 2 branches covered.">        fileName = getContentDispositionFileName(fetched == null ? null : fetched.getResponse());</span>
+      }
+
+<span class="fc bfc" id="L1923" title="All 2 branches covered.">      if (isBlank(FilenameUtils.getExtension(fileName))) {</span>
+<span class="fc" id="L1924">        throw new MediaFetchException(uri, &quot;No filename extension found: &quot; + fileName, null);</span>
+      }
+<span class="fc" id="L1926">      SourceInputStream source = new SourceInputStream(in);</span>
+      try {
+<span class="fc" id="L1928">        return addContentToRepo(mp, elementId, fileName, source);</span>
+<span class="fc" id="L1929">      } catch (IOException e) {</span>
+<span class="fc bfc" id="L1930" title="All 2 branches covered.">        if (source.readFailed) {</span>
+<span class="fc" id="L1931">          throw new MediaFetchException(uri, e);</span>
+        }
+<span class="fc" id="L1933">        throw e;</span>
+      }
+    } finally {
+      try {
+<span class="fc bfc" id="L1937" title="All 2 branches covered.">        if (in != null) {</span>
+<span class="fc" id="L1938">          in.close();</span>
+        }
+      } finally {
+        // Whatever happens to the stream, the response and its client must not be left open
+<span class="fc bfc" id="L1942" title="All 2 branches covered.">        if (fetched != null) {</span>
+<span class="fc" id="L1943">          fetched.close();</span>
+        }
+      }
+    }
+  }
+
+  /** The response to fetching a URL, which has to be closed once it has been read. */
+  protected final class FetchedUrl implements Closeable {
+
+    private final ClassicHttpResponse response;
+    private final CloseableHttpClient externalHttpClient;
+
+<span class="fc" id="L1955">    private FetchedUrl(ClassicHttpResponse response, CloseableHttpClient externalHttpClient) {</span>
+<span class="fc" id="L1956">      this.response = response;</span>
+<span class="fc" id="L1957">      this.externalHttpClient = externalHttpClient;</span>
+<span class="fc" id="L1958">    }</span>
+
+    public ClassicHttpResponse getResponse() {
+<span class="fc" id="L1961">      return response;</span>
+    }
+
+    @Override
+    public void close() throws IOException {
+      // The response goes first: closing it reads what is left of it, which fails once its client is closed
+      try {
+<span class="fc" id="L1968">        httpClient.close(response);</span>
+      } finally {
+<span class="fc bfc" id="L1970" title="All 2 branches covered.">        if (externalHttpClient != null) {</span>
+<span class="fc" id="L1971">          externalHttpClient.close();</span>
+        }
+      }
+<span class="fc" id="L1974">    }</span>
+  }
+
+  /**
+   * Fetch a URL which has been supplied by a user, be it as a parameter of a request or as the location of an
+   * element of a media package the user handed in. The URL is fetched only if the fetch policy allows it, which is
+   * verified for the target of every redirect as well.
+   *
+   * @param uri
+   *          the URL to fetch
+   * @param useDownloadCredentials
+   *          whether to authenticate with the configured download credentials if the URL matches the download source
+   * @return the response, which is not a redirect but may have any other status
+   * @throws IOException
+   *           if the URL may not be fetched or fetching it fails
+   */
+  protected FetchedUrl fetch(URI uri, boolean useDownloadCredentials) throws IOException {
+    // Only http(s) may be fetched
+<span class="fc" id="L1992">    UrlFetchGuard.requireHttp(uri);</span>
+
+<span class="fc" id="L1994">    ClassicHttpResponse response = null;</span>
+<span class="fc" id="L1995">    CloseableHttpClient externalHttpClient = null;</span>
+<span class="fc" id="L1996">    boolean success = false;</span>
+    try {
+      // Redirects are followed here instead of by the HTTP client so that the target of every single hop is
+      // checked against the fetch policy. Were the client to follow them, one redirect would be enough to reach
+      // an address the policy blocks.
+<span class="fc" id="L2001">      URI target = uri;</span>
+<span class="fc" id="L2002">      for (int hop = 0;; hop++) {</span>
+        // The clients connect to the addresses which have been checked only. Were they to resolve the host
+        // again, its name could point somewhere else by then.
+<span class="fc" id="L2005">        final DnsResolver dnsResolver = checkFetchAllowed(target);</span>
+
+<span class="fc" id="L2007">        HttpGet get = new HttpGet(target);</span>
+
+        // Note that the download credentials are re-evaluated for every hop, so that a redirect cannot divert
+        // them to a host which does not match the configured source.
+<span class="fc bfc" id="L2011" title="All 6 branches covered.">        if (useDownloadCredentials &amp;&amp; !isBlank(downloadSource) &amp;&amp; target.toString().matches(downloadSource)) {</span>
+          // NB: We're creating a new client here with *different* auth than the system auth creds
+<span class="fc" id="L2013">          externalHttpClient = getAuthedHttpClient(dnsResolver);</span>
+<span class="fc" id="L2014">          get.setHeader(&quot;X-Requested-Auth&quot;, downloadAuthMethod);</span>
+<span class="pc bpc" id="L2015" title="3 of 4 branches missed.">          if (&quot;Basic&quot;.equals(downloadAuthMethod) &amp;&amp; downloadAuthForceBasic) {</span>
+<span class="nc" id="L2016">            String auth = downloadUser + &quot;:&quot; + downloadPassword;</span>
+<span class="nc" id="L2017">            byte[] encodedAuth = Base64.getEncoder().encode(auth.getBytes(StandardCharsets.ISO_8859_1));</span>
+<span class="nc" id="L2018">            String authHeader = &quot;Basic &quot; + new String(encodedAuth);</span>
+<span class="nc" id="L2019">            get.setHeader(HttpHeaders.AUTHORIZATION, authHeader);</span>
+          }
+<span class="fc" id="L2021">          response = externalHttpClient.execute(get);</span>
+        } else {
+          // The URL has been supplied by a user, so the request must not authenticate as Opencast. Otherwise, a URL
+          // pointing at one of Opencast's own hosts would be requested with the permissions of the system account.
+<span class="fc" id="L2025">          response = httpClient.executeWithoutRedirects(get, dnsResolver, false);</span>
+        }
+
+<span class="pc bpc" id="L2028" title="1 of 2 branches missed.">        if (null == response) {</span>
+          // If you get here then chances are you're using a mock httpClient which does not have appropriate
+          // mocking to respond to the URL you are feeding it.  Try adding that URL to the mock and see if that works.
+<span class="nc" id="L2031">          throw new IOException(&quot;Null response object from the http client, refer to code for explanation&quot;);</span>
+        }
+
+<span class="fc" id="L2034">        final URI redirect = UrlFetchGuard.getRedirectTarget(target, response);</span>
+<span class="fc bfc" id="L2035" title="All 2 branches covered.">        if (redirect == null) {</span>
+<span class="fc" id="L2036">          success = true;</span>
+<span class="fc" id="L2037">          return new FetchedUrl(response, externalHttpClient);</span>
+        }
+<span class="pc bpc" id="L2039" title="1 of 2 branches missed.">        if (hop &gt;= MAX_FETCH_REDIRECTS) {</span>
+<span class="nc" id="L2040">          throw new IOException(&quot;Too many redirects while fetching &quot; + uri);</span>
+        }
+<span class="fc" id="L2042">        logger.debug(&quot;Following redirect from {} to {}&quot;, target, redirect);</span>
+<span class="fc" id="L2043">        EntityUtils.consumeQuietly(response.getEntity());</span>
+<span class="fc" id="L2044">        httpClient.close(response);</span>
+<span class="fc" id="L2045">        response = null;</span>
+<span class="pc bpc" id="L2046" title="1 of 2 branches missed.">        if (externalHttpClient != null) {</span>
+<span class="nc" id="L2047">          externalHttpClient.close();</span>
+<span class="nc" id="L2048">          externalHttpClient = null;</span>
+        }
+<span class="fc" id="L2050">        target = redirect;</span>
+      }
+    } finally {
+<span class="fc bfc" id="L2053" title="All 2 branches covered.">      if (!success) {</span>
+        try {
+<span class="fc" id="L2055">          httpClient.close(response);</span>
+        } finally {
+<span class="pc bpc" id="L2057" title="1 of 2 branches missed.">          if (externalHttpClient != null) {</span>
+<span class="nc" id="L2058">            externalHttpClient.close();</span>
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Verify that a URL supplied by a user may be fetched, ie that it does not point at an address the fetch policy
+   * blocks. Opencast's own hosts are exempt: they are configured by an administrator, they are commonly located on a
+   * private network, and fetching media package elements from them is a normal part of operating a cluster.
+   *
+   * @return the resolver to use for fetching the URL, which yields the addresses that have been checked and nothing
+   *         else
+   * @throws IOException
+   *           if the host cannot be resolved or any of its addresses is blocked
+   */
+  private DnsResolver checkFetchAllowed(URI uri) throws IOException {
+<span class="fc" id="L2076">    return new UrlFetchGuard(fetchPolicy, hostResolver, opencastHosts).check(uri);</span>
+  }
+
+  private String getContentDispositionFileName(ClassicHttpResponse response) {
+<span class="fc bfc" id="L2080" title="All 2 branches covered.">    if (response == null) {</span>
+<span class="fc" id="L2081">      return null;</span>
+    }
+
+<span class="fc" id="L2084">    Header header = response.getFirstHeader(&quot;Content-Disposition&quot;);</span>
+<span class="pc bpc" id="L2085" title="1 of 4 branches missed.">    if (header == null || isBlank(header.getValue())) {</span>
+<span class="fc" id="L2086">      return null;</span>
+    }
+<span class="fc" id="L2088">    ContentDisposition contentDisposition = new ContentDisposition(header.getValue());</span>
+<span class="fc" id="L2089">    return contentDisposition.getParameter(&quot;filename&quot;);</span>
+  }
+
+  /**
+   * Stores the content of an upload in the working file repository.
+   *
+   * If reading the upload fails, the client is to blame, e.g. because it closed the connection. That is no reason to
+   * consider this service unhealthy, so the job is marked as failed because of its data.
+   */
+  private URI addUploadToRepo(Job job, MediaPackage mp, String elementId, String filename, InputStream upload)
+          throws IOException {
+<span class="fc" id="L2100">    SourceInputStream in = new SourceInputStream(upload);</span>
+    try {
+<span class="nc" id="L2102">      return addContentToRepo(mp, elementId, filename, in);</span>
+<span class="fc" id="L2103">    } catch (IOException e) {</span>
+<span class="fc bfc" id="L2104" title="All 2 branches covered.">      if (in.readFailed) {</span>
+<span class="fc" id="L2105">        job.setStatus(Job.Status.FAILED, Job.FailureReason.DATA);</span>
+      }
+<span class="fc" id="L2107">      throw e;</span>
+    }
+  }
+
+  private URI addContentToRepo(MediaPackage mp, String elementId, String filename, InputStream file)
+          throws IOException {
+<span class="fc" id="L2113">    ProgressInputStream progressInputStream = new ProgressInputStream(file);</span>
+<span class="fc" id="L2114">    return workingFileRepository.put(mp.getIdentifier().toString(), elementId, filename, progressInputStream);</span>
+  }
+
+  /**
+   * A stream of content from an upload or download which remembers whether reading from it failed, as opposed to
+   * processing what was read.
+   */
+  private static final class SourceInputStream extends ProxyInputStream {
+<span class="fc" id="L2122">    private volatile boolean readFailed = false;</span>
+
+    SourceInputStream(InputStream in) {
+<span class="fc" id="L2125">      super(in);</span>
+<span class="fc" id="L2126">    }</span>
+
+    @Override
+    protected void handleIOException(IOException e) throws IOException {
+<span class="fc" id="L2130">      readFailed = true;</span>
+<span class="fc" id="L2131">      throw e;</span>
+    }
+  }
+
+  private MediaPackage addContentToMediaPackage(MediaPackage mp, String elementId, URI uri,
+          MediaPackageElement.Type type, MediaPackageElementFlavor flavor) {
+<span class="fc" id="L2137">    logger.info(&quot;Adding element of type {} to mediapackage {}&quot;, type, mp);</span>
+<span class="fc" id="L2138">    MediaPackageElement mpe = mp.add(uri, type, flavor);</span>
+<span class="fc" id="L2139">    mpe.setIdentifier(elementId);</span>
+<span class="fc" id="L2140">    return mp;</span>
+  }
+
+  // ---------------------------------------------
+  // --------- bind and unbind bundles ---------
+  // ---------------------------------------------
+  @Reference
+  public void setWorkflowService(WorkflowService workflowService) {
+<span class="fc" id="L2148">    this.workflowService = workflowService;</span>
+<span class="fc" id="L2149">  }</span>
+
+  @Reference
+  public void setWorkingFileRepository(WorkingFileRepository workingFileRepository) {
+<span class="fc" id="L2153">    this.workingFileRepository = workingFileRepository;</span>
+<span class="fc" id="L2154">  }</span>
+
+  @Reference
+  public void setSeriesService(SeriesService seriesService) {
+<span class="fc" id="L2158">    this.seriesService = seriesService;</span>
+<span class="fc" id="L2159">  }</span>
+
+  @Reference
+  public void setDublinCoreService(DublinCoreCatalogService dublinCoreService) {
+<span class="fc" id="L2163">    this.dublinCoreService = dublinCoreService;</span>
+<span class="fc" id="L2164">  }</span>
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#getServiceRegistry()
+   */
+  @Override
+  protected ServiceRegistry getServiceRegistry() {
+<span class="fc" id="L2173">    return serviceRegistry;</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#process(org.opencastproject.job.api.Job)
+   */
+  @Override
+  protected String process(Job job) throws Exception {
+<span class="nc" id="L2183">    throw new IllegalStateException(&quot;Ingest jobs are not expected to be dispatched&quot;);</span>
+  }
+
+  /**
+   * Callback for setting the security service.
+   *
+   * @param securityService
+   *          the securityService to set
+   */
+  @Reference
+  public void setSecurityService(SecurityService securityService) {
+<span class="fc" id="L2194">    this.securityService = securityService;</span>
+<span class="fc" id="L2195">  }</span>
+
+  /**
+   * Callback for setting the user directory service.
+   *
+   * @param userDirectoryService
+   *          the userDirectoryService to set
+   */
+  @Reference
+  public void setUserDirectoryService(UserDirectoryService userDirectoryService) {
+<span class="nc" id="L2205">    this.userDirectoryService = userDirectoryService;</span>
+<span class="nc" id="L2206">  }</span>
+
+  /**
+   * Callback for setting the scheduler service.
+   *
+   * @param schedulerService
+   *          the scheduler service to set
+   */
+  @Reference(
+      policy = ReferencePolicy.DYNAMIC,
+      cardinality = ReferenceCardinality.OPTIONAL,
+      unbind = &quot;unsetSchedulerService&quot;
+  )
+  public void setSchedulerService(SchedulerService schedulerService) {
+<span class="fc" id="L2220">    this.schedulerService = schedulerService;</span>
+<span class="fc" id="L2221">  }</span>
+
+  public void unsetSchedulerService(SchedulerService schedulerService) {
+<span class="nc bnc" id="L2224" title="All 2 branches missed.">    if (this.schedulerService == schedulerService) {</span>
+<span class="nc" id="L2225">      this.schedulerService = null;</span>
+    }
+<span class="nc" id="L2227">  }</span>
+
+  /**
+   * Sets a reference to the organization directory service.
+   *
+   * @param organizationDirectory
+   *          the organization directory
+   */
+  @Reference
+  public void setOrganizationDirectoryService(OrganizationDirectoryService organizationDirectory) {
+<span class="fc" id="L2237">    organizationDirectoryService = organizationDirectory;</span>
+<span class="fc" id="L2238">  }</span>
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#getSecurityService()
+   */
+  @Override
+  protected SecurityService getSecurityService() {
+<span class="nc" id="L2247">    return securityService;</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#getUserDirectoryService()
+   */
+  @Override
+  protected UserDirectoryService getUserDirectoryService() {
+<span class="nc" id="L2257">    return userDirectoryService;</span>
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#getOrganizationDirectoryService()
+   */
+  @Override
+  protected OrganizationDirectoryService getOrganizationDirectoryService() {
+<span class="nc" id="L2267">    return organizationDirectoryService;</span>
+  }
+
+  protected CloseableHttpClient getAuthedHttpClient(DnsResolver dnsResolver) {
+    // The client connects to the addresses returned by the resolver only. Redirects are followed by the caller, which
+    // checks the target of every hop.
+<span class="nc" id="L2273">    HttpClientBuilder cb = HttpClientBuilder.create()</span>
+<span class="nc" id="L2274">        .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create().setDnsResolver(dnsResolver).build())</span>
+<span class="nc" id="L2275">        .disableRedirectHandling();</span>
+<span class="nc" id="L2276">    BasicCredentialsProvider provider = new BasicCredentialsProvider();</span>
+<span class="nc" id="L2277">    String schema = StandardAuthScheme.DIGEST;</span>
+<span class="nc bnc" id="L2278" title="All 2 branches missed.">    if (&quot;Basic&quot;.equals(downloadAuthMethod)) {</span>
+<span class="nc" id="L2279">      schema = StandardAuthScheme.BASIC;</span>
+    }
+<span class="nc" id="L2281">    provider.setCredentials(</span>
+        new AuthScope(null, null, -1, null, schema),
+<span class="nc" id="L2283">        new UsernamePasswordCredentials(downloadUser, downloadPassword.toCharArray()));</span>
+<span class="nc" id="L2284">    return cb.setDefaultCredentialsProvider(provider).build();</span>
+  }
+
+  private MediaPackage createSmil(MediaPackage mediaPackage) throws IOException, IngestException {
+<span class="fc" id="L2288">    List&lt;Track&gt; partialTracks = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L2289" title="All 2 branches covered.">    for (Track track : mediaPackage.getTracks()) {</span>
+<span class="fc" id="L2290">      Long startTime = partialTrackStartTimes.getIfPresent(track.getIdentifier());</span>
+<span class="fc bfc" id="L2291" title="All 2 branches covered.">      if (startTime != null) {</span>
+<span class="fc" id="L2292">        partialTracks.add(track);</span>
+      }
+    }
+
+    // No partial track available return without adding SMIL catalog
+<span class="fc bfc" id="L2297" title="All 2 branches covered.">    if (partialTracks.isEmpty()) {</span>
+<span class="fc" id="L2298">      return mediaPackage;</span>
+    }
+
+    // Inspect the partial tracks
+<span class="fc" id="L2302">    List&lt;Track&gt; tracks = partialTracks.stream()</span>
+<span class="fc" id="L2303">        .map(track -&gt; {</span>
+          try {
+            // Create a media inspection job for a mediapackage element.
+<span class="fc" id="L2306">            return mediaInspectionService.enrich(track, true);</span>
+<span class="nc" id="L2307">          } catch (Exception e) {</span>
+<span class="nc" id="L2308">            throw new RuntimeException(&quot;Error enriching track&quot;, e);</span>
+          }
+        })
+<span class="fc" id="L2311">        .map(job -&gt; {</span>
+          try {
+            // Interpret the payload of a completed Job as a MediaPackageElement.
+            // Wait for the job to complete if necessary
+<span class="fc" id="L2315">            waitForJob(getServiceRegistry(), Optional.empty(), job);</span>
+<span class="fc" id="L2316">            return (Track) MediaPackageElementParser.getFromXml(job.getPayload());</span>
+<span class="nc" id="L2317">          } catch (Exception e) {</span>
+<span class="nc" id="L2318">            throw new RuntimeException(&quot;Error parsing job payload as track&quot;, e);</span>
+          }
+        })
+<span class="fc" id="L2321">        .peek(MediaPackageSupport.updateElement(mediaPackage))</span>
+<span class="fc" id="L2322">        .collect(Collectors.toList());</span>
+
+    // Create the SMIL document
+<span class="fc" id="L2325">    org.w3c.dom.Document smilDocument = SmilUtil.createSmil();</span>
+<span class="fc bfc" id="L2326" title="All 2 branches covered.">    for (Track track : tracks) {</span>
+<span class="fc" id="L2327">      Long startTime = partialTrackStartTimes.getIfPresent(track.getIdentifier());</span>
+<span class="pc bpc" id="L2328" title="1 of 2 branches missed.">      if (startTime == null) {</span>
+<span class="nc" id="L2329">        logger.error(&quot;No start time found for track {}&quot;, track);</span>
+<span class="nc" id="L2330">        throw new IngestException(&quot;No start time found for track &quot; + track.getIdentifier());</span>
+      }
+<span class="fc" id="L2332">      smilDocument = addSmilTrack(smilDocument, track, startTime);</span>
+<span class="fc" id="L2333">      partialTrackStartTimes.invalidate(track.getIdentifier());</span>
+<span class="fc" id="L2334">    }</span>
+
+    // Store the SMIL document in the mediapackage
+<span class="fc" id="L2337">    return addSmilCatalog(smilDocument, mediaPackage);</span>
+  }
+
+  /**
+   * Adds a SMIL catalog to a mediapackage if it's not already existing.
+   *
+   * @param smilDocument
+   *          the smil document
+   * @param mediaPackage
+   *          the mediapackage to extend with the SMIL catalog
+   * @return the augmented mediapcakge
+   * @throws IOException
+   *           if reading or writing of the SMIL catalog fails
+   * @throws IngestException
+   *           if the SMIL catalog already exists
+   */
+  private MediaPackage addSmilCatalog(org.w3c.dom.Document smilDocument, MediaPackage mediaPackage)
+          throws IOException, IngestException {
+<span class="fc" id="L2355">    Optional&lt;org.w3c.dom.Document&gt; optSmilDocument = loadSmilDocument(workingFileRepository, mediaPackage);</span>
+<span class="pc bpc" id="L2356" title="1 of 2 branches missed.">    if (optSmilDocument.isPresent()) {</span>
+<span class="nc" id="L2357">      throw new IngestException(&quot;SMIL already exists!&quot;);</span>
+    }
+
+<span class="fc" id="L2360">    InputStream in = null;</span>
+    try {
+<span class="fc" id="L2362">      in = XmlUtil.serializeDocument(smilDocument);</span>
+<span class="fc" id="L2363">      String elementId = UUID.randomUUID().toString();</span>
+<span class="fc" id="L2364">      URI uri = workingFileRepository.put(mediaPackage.getIdentifier().toString(), elementId, PARTIAL_SMIL_NAME, in);</span>
+<span class="fc" id="L2365">      MediaPackageElement mpe = mediaPackage.add(uri, MediaPackageElement.Type.Catalog, MediaPackageElements.SMIL);</span>
+<span class="fc" id="L2366">      mpe.setIdentifier(elementId);</span>
+      // Reset the checksum since it changed
+<span class="fc" id="L2368">      mpe.setChecksum(null);</span>
+<span class="fc" id="L2369">      mpe.setMimeType(MimeTypes.SMIL);</span>
+<span class="fc" id="L2370">      return mediaPackage;</span>
+    } finally {
+<span class="fc" id="L2372">      IoSupport.closeQuietly(in);</span>
+    }
+  }
+
+  /**
+   * Load a SMIL document of a media package.
+   *
+   * @return the document or none if no media package element found.
+   */
+  private Optional&lt;org.w3c.dom.Document&gt; loadSmilDocument(final WorkingFileRepository workingFileRepository,
+          MediaPackage mp) {
+<span class="fc" id="L2383">    return Arrays.stream(mp.getElements())</span>
+<span class="fc" id="L2384">        .filter(MediaPackageSupport.Filters::isSmilCatalog)</span>
+<span class="fc" id="L2385">        .findFirst()</span>
+<span class="fc" id="L2386">        .map(mpe -&gt; {</span>
+<span class="nc" id="L2387">          try (InputStream in = workingFileRepository.get(</span>
+<span class="nc" id="L2388">              mpe.getMediaPackage().getIdentifier().toString(),</span>
+<span class="nc" id="L2389">              mpe.getIdentifier())) {</span>
+<span class="nc" id="L2390">            return SmilUtil.loadSmilDocument(in, mpe);</span>
+<span class="nc" id="L2391">          } catch (Exception e) {</span>
+<span class="nc" id="L2392">            logger.warn(&quot;Unable to load smil document from catalog '{}'&quot;, mpe, e);</span>
+<span class="nc" id="L2393">            return Misc.chuck(e);</span>
+          }
+        });
+  }
+
+  /**
+   * Adds a SMIL track by a mediapackage track to a SMIL document
+   *
+   * @param smilDocument
+   *          the SMIL document to extend
+   * @param track
+   *          the mediapackage track
+   * @param startTime
+   *          the start time
+   * @return the augmented SMIL document
+   * @throws IngestException
+   *           if the partial flavor type is not valid
+   */
+  private org.w3c.dom.Document addSmilTrack(org.w3c.dom.Document smilDocument, Track track, long startTime)
+          throws IngestException {
+<span class="fc bfc" id="L2413" title="All 2 branches covered.">    if (MediaPackageElements.PRESENTER_SOURCE.getType().equals(track.getFlavor().getType())) {</span>
+<span class="fc" id="L2414">      return SmilUtil.addTrack(smilDocument, SmilUtil.TrackType.PRESENTER, track.hasVideo(), startTime,</span>
+<span class="fc" id="L2415">              track.getDuration(), track.getURI(), track.getIdentifier());</span>
+<span class="pc bpc" id="L2416" title="1 of 2 branches missed.">    } else if (MediaPackageElements.PRESENTATION_SOURCE.getType().equals(track.getFlavor().getType())) {</span>
+<span class="fc" id="L2417">      return SmilUtil.addTrack(smilDocument, SmilUtil.TrackType.PRESENTATION, track.hasVideo(), startTime,</span>
+<span class="fc" id="L2418">              track.getDuration(), track.getURI(), track.getIdentifier());</span>
+    } else {
+<span class="nc" id="L2420">      logger.warn(&quot;Invalid partial flavor type {} of track {}&quot;, track.getFlavor(), track);</span>
+<span class="nc" id="L2421">      throw new IngestException(</span>
+<span class="nc" id="L2422">              &quot;Invalid partial flavor type &quot; + track.getFlavor().getType() + &quot; of track &quot; + track.getURI().toString());</span>
+    }
+  }
+
+  private MediaPackage checkForCASeries(MediaPackage mp, String seriesAppendName) {
+    //Check for media package id and CA series appendix set
+<span class="nc bnc" id="L2428" title="All 4 branches missed.">    if (mp == null || seriesAppendName == null) {</span>
+<span class="nc" id="L2429">      logger.debug(&quot;No series name provided&quot;);</span>
+<span class="nc" id="L2430">      return mp;</span>
+    }
+
+    // Verify user is a CA by checking roles and captureAgentId
+<span class="nc" id="L2434">    User user = securityService.getUser();</span>
+<span class="nc bnc" id="L2435" title="All 4 branches missed.">    if (!SecurityUtil.isGlobalAdmin(user) &amp;&amp; !user.hasRole(GLOBAL_CAPTURE_AGENT_ROLE)) {</span>
+<span class="nc" id="L2436">      logger.info(&quot;User '{}' is missing capture agent roles, won't apply CASeries&quot;, user.getUsername());</span>
+<span class="nc" id="L2437">      return mp;</span>
+    }
+    //Get capture agent name
+<span class="nc" id="L2440">    String captureAgentId = null;</span>
+<span class="nc" id="L2441">    Catalog[] catalog = mp.getCatalogs(MediaPackageElementFlavor.flavor(&quot;dublincore&quot;, &quot;episode&quot;));</span>
+<span class="nc bnc" id="L2442" title="All 2 branches missed.">    if (catalog.length == 1) {</span>
+<span class="nc" id="L2443">      try (InputStream catalogInputStream = workingFileRepository.get(mp.getIdentifier().toString(),</span>
+<span class="nc" id="L2444">          catalog[0].getIdentifier())) {</span>
+<span class="nc" id="L2445">        DublinCoreCatalog dc = dublinCoreService.load(catalogInputStream);</span>
+<span class="nc" id="L2446">        captureAgentId = getCaptureAgent(dc);</span>
+<span class="nc" id="L2447">      } catch (Exception e) {</span>
+<span class="nc" id="L2448">        logger.info(&quot;Unable to determine capture agent name&quot;);</span>
+<span class="nc" id="L2449">      }</span>
+    }
+<span class="nc bnc" id="L2451" title="All 2 branches missed.">    if (captureAgentId == null) {</span>
+<span class="nc" id="L2452">      logger.info(&quot;No Capture Agent ID defined for MediaPackage {}, won't apply CASeries&quot;, mp.getIdentifier());</span>
+<span class="nc" id="L2453">      return mp;</span>
+    }
+<span class="nc" id="L2455">    logger.info(&quot;Applying CASeries to MediaPackage {} for capture agent '{}'&quot;, mp.getIdentifier(), captureAgentId);</span>
+
+    // Find or create CA series
+<span class="nc" id="L2458">    String seriesId = captureAgentId.replaceAll(&quot;[^\\w-_.:;()]+&quot;, &quot;_&quot;);</span>
+<span class="nc" id="L2459">    String seriesName = captureAgentId + seriesAppendName;</span>
+
+    try {
+<span class="nc" id="L2462">      seriesService.getSeries(seriesId);</span>
+<span class="nc" id="L2463">    } catch (NotFoundException nfe) {</span>
+      try {
+<span class="nc" id="L2465">        List&lt;String&gt; roleNames = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L2466">        String roleName = SecurityUtil.getCaptureAgentRole(captureAgentId);</span>
+<span class="nc" id="L2467">        roleNames.add(roleName);</span>
+<span class="nc" id="L2468">        logger.debug(&quot;Capture agent role name: {}&quot;, roleName);</span>
+
+<span class="nc" id="L2470">        String username = user.getUsername();</span>
+<span class="nc" id="L2471">        roleNames.add(UserIdRoleProvider.getUserIdRole(username));</span>
+
+<span class="nc" id="L2473">        logger.info(&quot;Creating new series for capture agent '{}' and user '{}'&quot;, captureAgentId, username);</span>
+<span class="nc" id="L2474">        createSeries(seriesId, seriesName, roleNames);</span>
+<span class="nc" id="L2475">      } catch (Exception e) {</span>
+<span class="nc" id="L2476">        logger.error(&quot;Unable to create series {} for event {}&quot;, seriesName, mp, e);</span>
+<span class="nc" id="L2477">        return mp;</span>
+<span class="nc" id="L2478">      }</span>
+<span class="nc" id="L2479">    } catch (SeriesException | UnauthorizedException e) {</span>
+<span class="nc" id="L2480">      logger.error(&quot;Exception while searching for series {}&quot;, seriesName, e);</span>
+<span class="nc" id="L2481">      return mp;</span>
+<span class="nc" id="L2482">    }</span>
+
+    // Add the event to CA series
+<span class="nc" id="L2485">    mp.setSeries(seriesId);</span>
+<span class="nc" id="L2486">    mp.setSeriesTitle(seriesName);</span>
+
+<span class="nc" id="L2488">    return mp;</span>
+  }
+
+  private DublinCoreCatalog createSeries(String seriesId, String seriesName, List&lt;String&gt; roleNames)
+          throws SeriesException, UnauthorizedException, NotFoundException {
+<span class="nc" id="L2493">    DublinCoreCatalog dc = DublinCores.mkOpencastSeries().getCatalog();</span>
+<span class="nc" id="L2494">    dc.set(PROPERTY_IDENTIFIER, seriesId);</span>
+<span class="nc" id="L2495">    dc.set(PROPERTY_TITLE, seriesName);</span>
+<span class="nc" id="L2496">    dc.set(DublinCore.PROPERTY_CREATED, EncodingSchemeUtils.encodeDate(new Date(), Precision.Second));</span>
+    // set series name
+<span class="nc" id="L2498">    DublinCoreCatalog createdSeries = seriesService.updateSeries(dc);</span>
+
+    // fill acl
+<span class="nc" id="L2501">    List&lt;AccessControlEntry&gt; aces = new ArrayList();</span>
+<span class="nc bnc" id="L2502" title="All 2 branches missed.">    for (String roleName : roleNames) {</span>
+<span class="nc" id="L2503">      AccessControlEntry aceRead = new AccessControlEntry(roleName, Permissions.Action.READ.toString(), true);</span>
+<span class="nc" id="L2504">      AccessControlEntry aceWrite = new AccessControlEntry(roleName, Permissions.Action.WRITE.toString(), true);</span>
+<span class="nc" id="L2505">      aces.add(aceRead);</span>
+<span class="nc" id="L2506">      aces.add(aceWrite);</span>
+<span class="nc" id="L2507">    }</span>
+<span class="nc" id="L2508">    AccessControlList acl = new AccessControlList(aces);</span>
+<span class="nc" id="L2509">    seriesService.updateAccessControl(seriesId, acl);</span>
+<span class="nc" id="L2510">    logger.info(&quot;Created capture agent series with name {} and id {}&quot;, seriesName, seriesId);</span>
+
+<span class="nc" id="L2512">    return dc;</span>
+  }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>
