@@ -1,0 +1,619 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../../jacoco-resources/report.gif" type="image/gif"/><title>VideoGridServiceImpl.java</title><link rel="stylesheet" href="../../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../../index.html" class="el_report">Opencast :: jacoco-reports</a> &gt; <a href="../index.html" class="el_bundle">opencast-videogrid-service-impl</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.videogrid.impl</a> &gt; <span class="el_source">VideoGridServiceImpl.java</span></div><h1>VideoGridServiceImpl.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.videogrid.impl;
+
+import org.opencastproject.job.api.AbstractJobProducer;
+import org.opencastproject.job.api.Job;
+import org.opencastproject.mediapackage.MediaPackageElementParser;
+import org.opencastproject.mediapackage.MediaPackageException;
+import org.opencastproject.mediapackage.Track;
+import org.opencastproject.security.api.OrganizationDirectoryService;
+import org.opencastproject.security.api.SecurityService;
+import org.opencastproject.security.api.UserDirectoryService;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.serviceregistry.api.ServiceRegistryException;
+import org.opencastproject.util.ConfigurationException;
+import org.opencastproject.util.IoSupport;
+import org.opencastproject.util.LoadUtil;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.videogrid.api.VideoGridSection;
+import org.opencastproject.videogrid.api.VideoGridService;
+import org.opencastproject.videogrid.api.VideoGridServiceException;
+import org.opencastproject.workspace.api.Workspace;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
+
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.io.FilenameUtils;
+import org.osgi.service.cm.ManagedService;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Reference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Dictionary;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/** Create video grids */
+@Component(
+    immediate = true,
+    service = { VideoGridService.class,ManagedService.class },
+    property = {
+        &quot;service.description=Video Grid Service&quot;,
+        &quot;service.pid=org.opencastproject.videogrid.impl.VideoGridServiceImpl&quot;
+    }
+)
+public class VideoGridServiceImpl extends AbstractJobProducer implements VideoGridService, ManagedService {
+
+  /** Configuration key for this operation's job load */
+  private static final String JOB_LOAD_CONFIG = &quot;job.load.videogrid&quot;;
+
+  /** The load introduced on the system by creating a job */
+  private static final float JOB_LOAD_DEFAULT = 1.5f;
+
+  /** The load introduced on the system by creating a job */
+<span class="fc" id="L89">  private float jobLoad = JOB_LOAD_DEFAULT;</span>
+
+<span class="fc" id="L91">  private static final Logger logger = LoggerFactory.getLogger(VideoGridServiceImpl.class);</span>
+
+  /** List of available operations on jobs */
+  private static final String OPERATION = &quot;createPartialTrack&quot;;
+
+  /** Services */
+  private Workspace workspace;
+  private ServiceRegistry serviceRegistry;
+  private SecurityService securityService;
+  private UserDirectoryService userDirectoryService;
+  private OrganizationDirectoryService organizationDirectoryService;
+
+  /** For JSON serialization */
+<span class="fc" id="L104">  private static final Gson gson = new Gson();</span>
+
+  /** Name used for the labels in the ffmpeg filter graph */
+  private static final String LAYOUT_NAME = &quot;webcam&quot;;
+
+  /** Static parts of the ffmpeg command */
+<span class="fc" id="L110">  private static final String[] FFMPEG = {&quot;ffmpeg&quot;, &quot;-y&quot;, &quot;-v&quot;, &quot;warning&quot;, &quot;-nostats&quot;, &quot;-max_error_rate&quot;, &quot;1.0&quot;};</span>
+  private static final String FFMPEG_WF_CODEC = &quot;h264&quot;;
+  private static final int FFMPEG_WF_FRAMERATE = 24;
+<span class="fc" id="L113">  private static final String[] FFMPEG_WF_ARGS = {</span>
+      &quot;-an&quot;, &quot;-codec&quot;, FFMPEG_WF_CODEC,
+      &quot;-q:v&quot;, &quot;2&quot;,
+<span class="fc" id="L116">      &quot;-g&quot;, Integer.toString(FFMPEG_WF_FRAMERATE * 10),</span>
+      &quot;-pix_fmt&quot;, &quot;yuv420p&quot;,
+<span class="fc" id="L118">      &quot;-r&quot;, Integer.toString(FFMPEG_WF_FRAMERATE)</span>
+  };
+
+  /** Creates a new videogrid service instance. */
+  public VideoGridServiceImpl() {
+<span class="fc" id="L123">    super(JOB_TYPE);</span>
+<span class="fc" id="L124">  }</span>
+
+  @Override
+  @Activate
+  public void activate(ComponentContext cc) {
+<span class="nc" id="L129">    super.activate(cc);</span>
+<span class="nc" id="L130">    logger.debug(&quot;Activated videogrid service&quot;);</span>
+<span class="nc" id="L131">  }</span>
+
+  @Override
+  public void updated(Dictionary properties) throws ConfigurationException {
+<span class="nc bnc" id="L135" title="All 2 branches missed.">    if (properties == null) {</span>
+<span class="nc" id="L136">      return;</span>
+    }
+<span class="nc" id="L138">    logger.debug(&quot;Start updating videogrid service&quot;);</span>
+
+<span class="nc" id="L140">    jobLoad = LoadUtil.getConfiguredLoadValue(properties, JOB_LOAD_CONFIG, JOB_LOAD_DEFAULT, serviceRegistry);</span>
+<span class="nc" id="L141">    logger.debug(&quot;Set videogrid job load to {}&quot;, jobLoad);</span>
+
+<span class="nc" id="L143">    logger.debug(&quot;Finished updating videogrid service&quot;);</span>
+<span class="nc" id="L144">  }</span>
+
+  /**
+   * {@inheritDoc}
+   *
+   * @see org.opencastproject.job.api.AbstractJobProducer#process(org.opencastproject.job.api.Job)
+   */
+  @Override
+  protected String process(Job job) throws Exception {
+<span class="fc" id="L153">    logger.debug(&quot;Started processing job {}&quot;, job.getId());</span>
+<span class="pc bpc" id="L154" title="1 of 2 branches missed.">    if (!OPERATION.equals(job.getOperation())) {</span>
+<span class="nc" id="L155">      throw new ServiceRegistryException(String.format(&quot;This service can't handle operations of type '%s'&quot;,</span>
+<span class="nc" id="L156">              job.getOperation()));</span>
+    }
+
+    // Parse arguments. The first argument describes the section to render, all others are the source tracks.
+<span class="fc" id="L160">    List&lt;String&gt; arguments = job.getArguments();</span>
+<span class="fc" id="L161">    VideoGridSection section = parseSection(arguments.get(0));</span>
+<span class="fc" id="L162">    List&lt;Track&gt; tracks = new ArrayList&lt;&gt;();</span>
+<span class="fc bfc" id="L163" title="All 2 branches covered.">    for (int i = 1; i &lt; arguments.size(); i++) {</span>
+<span class="fc" id="L164">      tracks.add((Track) MediaPackageElementParser.getFromXml(arguments.get(i)));</span>
+    }
+<span class="fc" id="L166">    checkTracks(section, tracks);</span>
+
+<span class="fc" id="L168">    String outputDirPath = String.format(&quot;%s/videogrid/%d/&quot;, workspace.rootDirectory(), job.getId());</span>
+<span class="fc" id="L169">    FileUtils.forceMkdir(new File(outputDirPath));</span>
+
+    // Get the local paths of all source videos
+<span class="fc" id="L172">    Map&lt;String, String&gt; trackPaths = new HashMap&lt;&gt;();</span>
+<span class="fc bfc" id="L173" title="All 2 branches covered.">    for (VideoGridSection.Tile tile : section.getTiles()) {</span>
+<span class="pc bpc" id="L174" title="1 of 2 branches missed.">      if (!trackPaths.containsKey(tile.getTrackId())) {</span>
+<span class="fc" id="L175">        Track track = tracks.stream()</span>
+<span class="fc" id="L176">                .filter(t -&gt; tile.getTrackId().equals(t.getIdentifier()))</span>
+<span class="fc" id="L177">                .findFirst()</span>
+<span class="fc" id="L178">                .get();</span>
+<span class="fc" id="L179">        trackPaths.put(tile.getTrackId(), getTrackPath(track));</span>
+      }
+<span class="fc" id="L181">    }</span>
+
+    // Build the command. Nothing from the job arguments is passed to the process verbatim.
+<span class="fc" id="L184">    String outputFile = outputDirPath + &quot;videogrid_for_Job_&quot; + job.getId() + &quot;.mp4&quot;;</span>
+<span class="fc" id="L185">    List&lt;String&gt; command = buildCommand(section, trackPaths, outputFile);</span>
+
+<span class="fc" id="L187">    logger.info(&quot;Running command: {}&quot;, command);</span>
+
+    // Run ffmpeg
+<span class="fc" id="L190">    ProcessBuilder pb = new ProcessBuilder(command);</span>
+<span class="fc" id="L191">    pb.redirectErrorStream(true);</span>
+<span class="fc" id="L192">    Process ffmpegProcess = null;</span>
+<span class="fc" id="L193">    int exitCode = 1;</span>
+<span class="fc" id="L194">    BufferedReader errStream = null;</span>
+    try {
+<span class="fc" id="L196">      ffmpegProcess = pb.start();</span>
+
+<span class="fc" id="L198">      errStream = new BufferedReader(new InputStreamReader(ffmpegProcess.getInputStream()));</span>
+<span class="fc" id="L199">      String line = errStream.readLine();</span>
+<span class="fc bfc" id="L200" title="All 2 branches covered.">      while (line != null) {</span>
+<span class="fc" id="L201">        logger.info(line);</span>
+<span class="fc" id="L202">        line = errStream.readLine();</span>
+      }
+
+<span class="fc" id="L205">      exitCode = ffmpegProcess.waitFor();</span>
+<span class="nc" id="L206">    } catch (IOException ex) {</span>
+<span class="nc" id="L207">      throw new VideoGridServiceException(&quot;Start ffmpeg process failed&quot;, ex);</span>
+<span class="nc" id="L208">    } catch (InterruptedException ex) {</span>
+<span class="nc" id="L209">      throw new VideoGridServiceException(&quot;Waiting for encoder process exited was interrupted unexpectedly&quot;, ex);</span>
+    } finally {
+<span class="fc" id="L211">      IoSupport.closeQuietly(ffmpegProcess);</span>
+<span class="fc" id="L212">      IoSupport.closeQuietly(errStream);</span>
+<span class="pc bpc" id="L213" title="1 of 2 branches missed.">      if (exitCode != 0) {</span>
+        try {
+<span class="nc" id="L215">          logger.warn(&quot;FFMPEG process exited with errorcode: &quot; + exitCode);</span>
+<span class="nc" id="L216">          FileUtils.forceDelete(new File(outputDirPath));</span>
+<span class="nc" id="L217">        } catch (IOException e) {</span>
+          // it is ok, no output file was generated by ffmpeg
+<span class="nc" id="L219">        }</span>
+      }
+    }
+
+<span class="pc bpc" id="L223" title="1 of 2 branches missed.">    if (exitCode != 0) {</span>
+<span class="nc" id="L224">      throw new Exception(String.format(&quot;The encoder process exited abnormally with exit code %s &quot;</span>
+<span class="nc" id="L225">              + &quot;using command\n%s&quot;, exitCode, String.join(&quot; &quot;, command)));</span>
+    }
+
+    // Put generated video into workspace
+<span class="fc" id="L229">    FileInputStream outputFileInputStream = null;</span>
+    URI videoFileUri;
+    try {
+<span class="fc" id="L232">      outputFileInputStream = new FileInputStream(outputFile);</span>
+<span class="fc" id="L233">      videoFileUri = workspace.putInCollection(&quot;videogrid&quot;,</span>
+<span class="fc" id="L234">              FilenameUtils.getName(outputFile), outputFileInputStream);</span>
+<span class="fc" id="L235">      logger.info(&quot;Copied the created video to the workspace {}&quot;, videoFileUri);</span>
+<span class="nc" id="L236">    } catch (FileNotFoundException ex) {</span>
+<span class="nc" id="L237">      throw new VideoGridServiceException(String.format(&quot;Video file '%s' not found&quot;, outputFile), ex);</span>
+<span class="nc" id="L238">    } catch (IOException ex) {</span>
+<span class="nc" id="L239">      throw new VideoGridServiceException(String.format(</span>
+              &quot;Can't write video file '%s' to workspace&quot;, outputFile), ex);
+<span class="nc" id="L241">    } catch (IllegalArgumentException ex) {</span>
+<span class="nc" id="L242">      throw new VideoGridServiceException(ex);</span>
+    } finally {
+<span class="fc" id="L244">      IoSupport.closeQuietly(outputFileInputStream);</span>
+    }
+
+<span class="fc" id="L247">    FileUtils.deleteQuietly(new File(workspace.rootDirectory(), String.format(&quot;videogrid/%d&quot;, job.getId())));</span>
+
+    // Return URIs to the videos;
+<span class="fc" id="L250">    return gson.toJson(videoFileUri);</span>
+  }
+
+  @Override
+  public Job createPartialTrack(VideoGridSection section, Track... tracks)
+          throws VideoGridServiceException, MediaPackageException {
+<span class="pc bpc" id="L256" title="1 of 2 branches missed.">    if (section == null) {</span>
+<span class="nc" id="L257">      throw new IllegalArgumentException(&quot;Section must not be null&quot;);</span>
+    }
+<span class="fc" id="L259">    section.validate();</span>
+<span class="fc" id="L260">    checkTracks(section, Arrays.asList(tracks));</span>
+<span class="fc" id="L261">    List&lt;String&gt; jobArguments = new ArrayList&lt;&gt;();</span>
+<span class="fc" id="L262">    jobArguments.add(gson.toJson(section));</span>
+<span class="fc bfc" id="L263" title="All 2 branches covered.">    for (Track track : tracks) {</span>
+<span class="fc" id="L264">      jobArguments.add(MediaPackageElementParser.getAsXml(track));</span>
+    }
+    try {
+<span class="fc" id="L267">      logger.debug(&quot;Create videogrid service job&quot;);</span>
+<span class="fc" id="L268">      return serviceRegistry.createJob(JOB_TYPE, OPERATION, jobArguments, jobLoad);</span>
+<span class="nc" id="L269">    } catch (ServiceRegistryException e) {</span>
+<span class="nc" id="L270">      throw new VideoGridServiceException(e);</span>
+    }
+  }
+
+  /**
+   * Parse and validate a serialized section.
+   *
+   * @param json
+   *          The section as JSON
+   * @return The validated section
+   * @throws IllegalArgumentException
+   *          If the section cannot be parsed or is invalid
+   */
+  static VideoGridSection parseSection(String json) throws IllegalArgumentException {
+    VideoGridSection section;
+    try {
+<span class="fc" id="L286">      section = gson.fromJson(json, VideoGridSection.class);</span>
+<span class="fc" id="L287">    } catch (JsonParseException e) {</span>
+<span class="fc" id="L288">      throw new IllegalArgumentException(&quot;Invalid video grid section&quot;, e);</span>
+<span class="fc" id="L289">    }</span>
+<span class="pc bpc" id="L290" title="1 of 2 branches missed.">    if (section == null) {</span>
+<span class="nc" id="L291">      throw new IllegalArgumentException(&quot;Video grid section must not be empty&quot;);</span>
+    }
+<span class="fc" id="L293">    section.validate();</span>
+<span class="fc" id="L294">    return section;</span>
+  }
+
+  /**
+   * Ensure that every tile of the section references one of the given tracks.
+   *
+   * @throws IllegalArgumentException
+   *          If a tile references an unknown track
+   */
+  private static void checkTracks(VideoGridSection section, List&lt;Track&gt; tracks) throws IllegalArgumentException {
+<span class="fc bfc" id="L304" title="All 2 branches covered.">    for (VideoGridSection.Tile tile : section.getTiles()) {</span>
+<span class="fc" id="L305">      boolean found = tracks.stream()</span>
+<span class="pc bpc" id="L306" title="1 of 4 branches missed.">              .anyMatch(track -&gt; track != null &amp;&amp; tile.getTrackId().equals(track.getIdentifier()));</span>
+<span class="fc bfc" id="L307" title="All 2 branches covered.">      if (!found) {</span>
+<span class="fc" id="L308">        throw new IllegalArgumentException(String.format(&quot;Track with id %s could not be found&quot;, tile.getTrackId()));</span>
+      }
+<span class="fc" id="L310">    }</span>
+<span class="fc" id="L311">  }</span>
+
+  /**
+   * Create the ffmpeg command that generates a video for the given section.
+   *
+   * The videos of the section are arranged in a grid layout. The grid layout is calculated in a way that maximizes
+   * area usage (i.e. minimizes the areas where the background color has to be shown) by checking the area usage for
+   * each combination of vertical and horizontal rows, based on the resolution of the layout area. The number of tiles
+   * per row/column is then used to generate a complex ffmpeg filter.
+   *
+   * All values used to build the command are either numbers, a validated color or file paths of the local
+   * workspace, which are escaped for use in the filter graph.
+   *
+   * @param section
+   *          The validated section to render
+   * @param trackPaths
+   *          Local file paths of the source videos by track identifier
+   * @param outputFile
+   *          Path of the file to write
+   * @return A command line ready ffmpeg command
+   */
+  static List&lt;String&gt; buildCommand(VideoGridSection section, Map&lt;String, String&gt; trackPaths, String outputFile) {
+    // Duration for this cut
+<span class="fc" id="L334">    long duration = section.getDuration();</span>
+<span class="fc" id="L335">    String bgColor = section.getBgColor();</span>
+<span class="fc" id="L336">    int width = section.getWidth();</span>
+<span class="fc" id="L337">    int height = section.getHeight();</span>
+
+<span class="fc" id="L339">    String ffmpegFilter = String.format(&quot;color=c=%s:s=%dx%d:r=24&quot;, bgColor, width, height);</span>
+
+<span class="fc" id="L341">    List&lt;VideoGridSection.Tile&gt; videos = section.getTiles();</span>
+<span class="fc" id="L342">    int videoCount = videos.size();</span>
+
+<span class="fc" id="L344">    logger.debug(&quot;Laying out {} videos&quot;, videoCount);</span>
+
+<span class="fc bfc" id="L346" title="All 2 branches covered.">    if (videoCount &gt; 0) {</span>
+<span class="fc" id="L347">      int tilesH = 0;</span>
+<span class="fc" id="L348">      int tilesV = 0;</span>
+<span class="fc" id="L349">      int tileWidth = 0;</span>
+<span class="fc" id="L350">      int tileHeight = 0;</span>
+<span class="fc" id="L351">      long totalArea = 0;</span>
+
+      // Do and exhaustive search to maximize video areas
+<span class="fc bfc" id="L354" title="All 2 branches covered.">      for (int tmpTilesV = 1; tmpTilesV &lt; videoCount + 1; tmpTilesV++) {</span>
+<span class="fc" id="L355">        int tmpTilesH = (int) Math.ceil((videoCount / (float) tmpTilesV));</span>
+<span class="fc" id="L356">        int tmpTileWidth = (int) (2 * Math.floor((float) width / tmpTilesH / 2));</span>
+<span class="fc" id="L357">        int tmpTileHeight = (int) (2 * Math.floor((float) height / tmpTilesV / 2));</span>
+
+<span class="pc bpc" id="L359" title="2 of 4 branches missed.">        if (tmpTileWidth &lt;= 0 || tmpTileHeight &lt;= 0) {</span>
+<span class="nc" id="L360">          continue;</span>
+        }
+
+<span class="fc" id="L363">        long tmpTotalArea = 0;</span>
+<span class="fc bfc" id="L364" title="All 2 branches covered.">        for (VideoGridSection.Tile video : videos) {</span>
+<span class="fc" id="L365">          int[] videoScaled = aspectScale(video.getWidth(), video.getHeight(), tmpTileWidth, tmpTileHeight);</span>
+<span class="fc" id="L366">          tmpTotalArea += (long) videoScaled[0] * videoScaled[1];</span>
+<span class="fc" id="L367">        }</span>
+
+<span class="pc bpc" id="L369" title="1 of 2 branches missed.">        if (tmpTotalArea &gt; totalArea) {</span>
+<span class="fc" id="L370">          tilesH = tmpTilesH;</span>
+<span class="fc" id="L371">          tilesV = tmpTilesV;</span>
+<span class="fc" id="L372">          tileWidth = tmpTileWidth;</span>
+<span class="fc" id="L373">          tileHeight = tmpTileHeight;</span>
+<span class="fc" id="L374">          totalArea = tmpTotalArea;</span>
+        }
+      }
+
+<span class="pc bpc" id="L378" title="2 of 4 branches missed.">      if (tilesH == 0 || tilesV == 0) {</span>
+<span class="nc" id="L379">        throw new IllegalArgumentException(&quot;Section is too small to fit all videos&quot;);</span>
+      }
+
+<span class="fc" id="L382">      int tileX = 0;</span>
+<span class="fc" id="L383">      int tileY = 0;</span>
+
+<span class="fc" id="L385">      logger.debug(&quot;Tiling in a {}x{} grid&quot;, tilesH, tilesV);</span>
+
+<span class="fc" id="L387">      ffmpegFilter += String.format(&quot;[%s_in];&quot;, LAYOUT_NAME);</span>
+
+<span class="fc bfc" id="L389" title="All 2 branches covered.">      for (VideoGridSection.Tile video : videos) {</span>
+<span class="fc" id="L390">        int[] videoScaled = aspectScale(video.getWidth(), video.getHeight(), tileWidth, tileHeight);</span>
+<span class="fc" id="L391">        int[] offset = padOffset(videoScaled[0], videoScaled[1], tileWidth, tileHeight);</span>
+
+        // TODO: Get a proper value instead of the badly hardcoded 0
+        // Offset in case the pts is greater than 0
+<span class="fc" id="L395">        long seekOffset = 0;</span>
+
+        // Webcam videos are variable, low fps; it might be that there's
+        // no frame until some time after the seek point. Start decoding
+        // 10s before the desired point to avoid this issue.
+<span class="fc" id="L400">        long seek = video.getStartTime() - 10000;</span>
+<span class="pc bpc" id="L401" title="1 of 2 branches missed.">        if (seek &lt; 0) {</span>
+<span class="fc" id="L402">          seek = 0;</span>
+        }
+
+<span class="fc" id="L405">        String padName = String.format(&quot;%s_x%d_y%d&quot;, LAYOUT_NAME, tileX, tileY);</span>
+
+        // Apply the video start time offset to seek to the correct point.
+        // Only actually apply the offset if we're already seeking so we
+        // don't start seeking in a file where we've overridden the seek
+        // behaviour.
+<span class="pc bpc" id="L411" title="1 of 2 branches missed.">        if (seek &gt; 0) {</span>
+<span class="nc" id="L412">          seek = seek + seekOffset;</span>
+        }
+<span class="fc" id="L414">        ffmpegFilter += String.format(&quot;movie=filename=%s:sp=%s&quot;,</span>
+<span class="fc" id="L415">                escapeFilterValue(trackPaths.get(video.getTrackId())), msToS(seek));</span>
+        // Subtract away the offset from the timestamps, so the trimming
+        // in the fps filter is accurate
+<span class="fc" id="L418">        ffmpegFilter += String.format(&quot;,setpts=PTS-%s/TB&quot;, msToS(seekOffset));</span>
+        // fps filter fills in frames up to the desired start point, and
+        // cuts the video there
+<span class="fc" id="L421">        ffmpegFilter += String.format(&quot;,fps=%d:start_time=%s&quot;, FFMPEG_WF_FRAMERATE, msToS(video.getStartTime()));</span>
+        // Reset the timestamps to start at 0 so that everything is synced
+        // for the video tiling, and scale to the desired size.
+<span class="fc" id="L424">        ffmpegFilter += String.format(&quot;,setpts=PTS-STARTPTS,scale=%d:%d,setsar=1&quot;, videoScaled[0], videoScaled[1]);</span>
+        // And finally, pad the video to the desired aspect ratio
+<span class="fc" id="L426">        ffmpegFilter += String.format(&quot;,pad=w=%d:h=%d:x=%d:y=%d:color=%s&quot;, tileWidth, tileHeight,</span>
+<span class="fc" id="L427">            offset[0], offset[1], bgColor);</span>
+<span class="fc" id="L428">        ffmpegFilter += String.format(&quot;[%s_movie];&quot;, padName);</span>
+
+        // In case the video was shorter than expected, we might have to pad
+        // it to length. do that by concatenating a video generated by the
+        // color filter. (It would be nice to repeat the last frame instead,
+        // but there's no easy way to do that.)
+<span class="fc" id="L434">        ffmpegFilter += String.format(&quot;color=c=%s:s=%dx%d:r=%d&quot;, bgColor, tileWidth, tileHeight,</span>
+<span class="fc" id="L435">            FFMPEG_WF_FRAMERATE);</span>
+<span class="fc" id="L436">        ffmpegFilter += String.format(&quot;[%s_pad];&quot;, padName);</span>
+<span class="fc" id="L437">        ffmpegFilter += String.format(&quot;[%s_movie][%s_pad]concat=n=2:v=1:a=0[%s];&quot;, padName, padName, padName);</span>
+
+<span class="fc" id="L439">        tileX += 1;</span>
+<span class="pc bpc" id="L440" title="1 of 2 branches missed.">        if (tileX &gt;= tilesH) {</span>
+<span class="fc" id="L441">          tileX = 0;</span>
+<span class="fc" id="L442">          tileY += 1;</span>
+        }
+<span class="fc" id="L444">      }</span>
+
+      // Create the video rows
+<span class="fc" id="L447">      int remaining = videoCount;</span>
+<span class="fc bfc" id="L448" title="All 2 branches covered.">      for (tileY = 0; tileY &lt; tilesV; tileY++) {</span>
+<span class="fc" id="L449">        int thisTilesH = Math.min(tilesH, remaining);</span>
+<span class="fc" id="L450">        remaining -= thisTilesH;</span>
+
+<span class="fc bfc" id="L452" title="All 2 branches covered.">        for (tileX = 0; tileX &lt; thisTilesH; tileX++) {</span>
+<span class="fc" id="L453">          ffmpegFilter += String.format(&quot;[%s_x%d_y%d]&quot;, LAYOUT_NAME, tileX, tileY);</span>
+        }
+<span class="pc bpc" id="L455" title="1 of 2 branches missed.">        if (thisTilesH &gt; 1) {</span>
+<span class="nc" id="L456">          ffmpegFilter += String.format(&quot;hstack=inputs=%d,&quot;, thisTilesH);</span>
+        }
+<span class="fc" id="L458">        ffmpegFilter += String.format(&quot;pad=w=%d:h=%d:color=%s&quot;, width, tileHeight, bgColor);</span>
+<span class="fc" id="L459">        ffmpegFilter += String.format(&quot;[%s_y%d];&quot;, LAYOUT_NAME, tileY);</span>
+      }
+
+      // Stack the video rows
+<span class="fc bfc" id="L463" title="All 2 branches covered.">      for (tileY = 0; tileY &lt; tilesV; tileY++) {</span>
+<span class="fc" id="L464">        ffmpegFilter += String.format(&quot;[%s_y%d]&quot;, LAYOUT_NAME, tileY);</span>
+      }
+<span class="pc bpc" id="L466" title="1 of 2 branches missed.">      if (tilesV &gt; 1) {</span>
+<span class="nc" id="L467">        ffmpegFilter += String.format(&quot;vstack=inputs=%d,&quot;, tilesV);</span>
+      }
+<span class="fc" id="L469">      ffmpegFilter += String.format(&quot;pad=w=%d:h=%d:color=%s&quot;, width, height, bgColor);</span>
+<span class="fc" id="L470">      ffmpegFilter += String.format(&quot;[%s];&quot;, LAYOUT_NAME);</span>
+<span class="fc" id="L471">      ffmpegFilter += String.format(&quot;[%s_in][%s]overlay=x=%d:y=%d&quot;, LAYOUT_NAME, LAYOUT_NAME,</span>
+<span class="fc" id="L472">          section.getX(), section.getY());</span>
+    }
+
+<span class="fc" id="L475">    ffmpegFilter += String.format(&quot;,trim=end=%s&quot;, msToS(duration));</span>
+
+<span class="fc" id="L477">    List&lt;String&gt; ffmpegCmd = new ArrayList&lt;&gt;(Arrays.asList(FFMPEG));</span>
+<span class="fc" id="L478">    ffmpegCmd.add(&quot;-filter_complex&quot;);</span>
+<span class="fc" id="L479">    ffmpegCmd.add(ffmpegFilter);</span>
+<span class="fc" id="L480">    ffmpegCmd.addAll(Arrays.asList(FFMPEG_WF_ARGS));</span>
+<span class="fc" id="L481">    ffmpegCmd.add(outputFile);</span>
+<span class="fc" id="L482">    return ffmpegCmd;</span>
+  }
+
+  /**
+   * Escape a value so that it can be used as option value of a filter in an ffmpeg filter graph.
+   *
+   * This applies both escaping levels described in the ffmpeg filter documentation: The first level escapes the
+   * value within the filter's option list; the second level escapes the result within the filter graph description.
+   *
+   * @param value
+   *          The value to escape
+   * @return The escaped value
+   */
+  static String escapeFilterValue(String value) {
+<span class="fc" id="L496">    StringBuilder optionEscaped = new StringBuilder();</span>
+    // Iterate over code points, not chars, to never separate the two halves of a surrogate pair
+<span class="fc" id="L498">    value.codePoints().forEach(c -&gt; {</span>
+<span class="pc bpc" id="L499" title="1 of 14 branches missed.">      if (!(c &gt;= 'a' &amp;&amp; c &lt;= 'z' || c &gt;= 'A' &amp;&amp; c &lt;= 'Z' || c &gt;= '0' &amp;&amp; c &lt;= '9' || &quot;/._-&quot;.indexOf(c) &gt;= 0)) {</span>
+<span class="fc" id="L500">        optionEscaped.append('\\');</span>
+      }
+<span class="fc" id="L502">      optionEscaped.appendCodePoint(c);</span>
+<span class="fc" id="L503">    });</span>
+    // Only ASCII characters are escaped here, so iterating over chars is safe
+<span class="fc" id="L505">    StringBuilder graphEscaped = new StringBuilder();</span>
+<span class="fc bfc" id="L506" title="All 2 branches covered.">    for (char c : optionEscaped.toString().toCharArray()) {</span>
+<span class="fc bfc" id="L507" title="All 2 branches covered.">      if (&quot;\\'[],;&quot;.indexOf(c) &gt;= 0) {</span>
+<span class="fc" id="L508">        graphEscaped.append('\\');</span>
+      }
+<span class="fc" id="L510">      graphEscaped.append(c);</span>
+    }
+<span class="fc" id="L512">    return graphEscaped.toString();</span>
+  }
+
+  /**
+   * Scale the video resolution to fit the new resolution while maintaining aspect ratio
+   *
+   * @return Actual new width and height of the video, guaranteed to be the same or smaller as the intended values
+   */
+  private static int[] aspectScale(int oldWidth, int oldHeight, int newWidth, int newHeight) {
+<span class="pc bpc" id="L521" title="1 of 2 branches missed.">    if ((float) oldWidth / oldHeight &gt; (float) newWidth / newHeight) {</span>
+<span class="nc" id="L522">      newHeight = (int) (2 * Math.round((float) oldHeight * newWidth / oldWidth / 2));</span>
+    } else {
+<span class="fc" id="L524">      newWidth = (int) (2 * Math.round((float) oldWidth * newHeight / oldHeight / 2));</span>
+    }
+<span class="fc" id="L526">    return new int[] { newWidth, newHeight };</span>
+  }
+
+  /**
+   * Calculate video offset from borders for ffmpeg pad operation
+   *
+   * @return The position (x, y) of the video within the padded area
+   */
+  private static int[] padOffset(int videoWidth, int videoHeight, int areaWidth, int areaHeight) {
+<span class="fc" id="L535">    int padX = (int) (2 * Math.round((float) (areaWidth - videoWidth) / 4));</span>
+<span class="fc" id="L536">    int padY = (int) (2 * Math.round((float) (areaHeight - videoHeight) / 4));</span>
+<span class="fc" id="L537">    return new int[] { padX, padY };</span>
+  }
+
+  /**
+   * Converts milliseconds to seconds and to string
+   *
+   * @param timestamp
+   *          Time in milliseconds, e.g. 12567
+   * @return Time in seconds, e.g. &quot;12.567&quot;
+   */
+  private static String msToS(long timestamp) {
+<span class="fc" id="L548">    double s = (double) timestamp / 1000;</span>
+<span class="fc" id="L549">    return String.format(Locale.US, &quot;%.3f&quot;, s);   // Locale.US to get a . instead of a ,</span>
+  }
+
+  /**
+   * Returns the absolute path of the track
+   *
+   * @param track
+   *          Track whose path you want
+   * @return {@String} containing the absolute path of the given track
+   * @throws VideoGridServiceException
+   */
+  private String getTrackPath(Track track) throws VideoGridServiceException {
+    File mediaFile;
+    try {
+<span class="fc" id="L563">      mediaFile = workspace.get(track.getURI());</span>
+<span class="nc" id="L564">    } catch (NotFoundException e) {</span>
+<span class="nc" id="L565">      throw new VideoGridServiceException(</span>
+              &quot;Error finding the media file in the workspace&quot;, e);
+<span class="nc" id="L567">    } catch (IOException e) {</span>
+<span class="nc" id="L568">      throw new VideoGridServiceException(</span>
+              &quot;Error reading the media file in the workspace&quot;, e);
+<span class="fc" id="L570">    }</span>
+<span class="fc" id="L571">    return mediaFile.getAbsolutePath();</span>
+  }
+
+  @Override
+  protected ServiceRegistry getServiceRegistry() {
+<span class="nc" id="L576">    return serviceRegistry;</span>
+  }
+
+  @Override
+  protected SecurityService getSecurityService() {
+<span class="nc" id="L581">    return securityService;</span>
+  }
+
+  @Override
+  protected UserDirectoryService getUserDirectoryService() {
+<span class="nc" id="L586">    return userDirectoryService;</span>
+  }
+
+  @Override
+  protected OrganizationDirectoryService getOrganizationDirectoryService() {
+<span class="nc" id="L591">    return organizationDirectoryService;</span>
+  }
+
+  @Reference
+  public void setWorkspace(Workspace workspace) {
+<span class="fc" id="L596">    this.workspace = workspace;</span>
+<span class="fc" id="L597">  }</span>
+
+  @Reference
+  public void setServiceRegistry(ServiceRegistry jobManager) {
+<span class="fc" id="L601">    this.serviceRegistry = jobManager;</span>
+<span class="fc" id="L602">  }</span>
+
+  @Reference
+  public void setSecurityService(SecurityService securityService) {
+<span class="nc" id="L606">    this.securityService = securityService;</span>
+<span class="nc" id="L607">  }</span>
+
+  @Reference
+  public void setUserDirectoryService(UserDirectoryService userDirectoryService) {
+<span class="nc" id="L611">    this.userDirectoryService = userDirectoryService;</span>
+<span class="nc" id="L612">  }</span>
+
+  @Reference
+  public void setOrganizationDirectoryService(OrganizationDirectoryService organizationDirectoryService) {
+<span class="nc" id="L616">    this.organizationDirectoryService = organizationDirectoryService;</span>
+<span class="nc" id="L617">  }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.12.202403310830</span></div></body></html>

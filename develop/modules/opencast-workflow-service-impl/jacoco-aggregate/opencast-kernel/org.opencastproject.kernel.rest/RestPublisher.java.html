@@ -1,0 +1,508 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang=""><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../../jacoco-resources/report.gif" type="image/gif"/><title>RestPublisher.java</title><link rel="stylesheet" href="../../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../../index.html" class="el_report">Opencast :: workflow-service-impl</a> &gt; <a href="../index.html" class="el_bundle">opencast-kernel</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.kernel.rest</a> &gt; <span class="el_source">RestPublisher.java</span></div><h1>RestPublisher.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.kernel.rest;
+
+import org.opencastproject.rest.RestConstants;
+import org.opencastproject.rest.StaticResource;
+import org.opencastproject.security.api.UnauthorizedException;
+import org.opencastproject.systems.OpencastConstants;
+import org.opencastproject.util.NotFoundException;
+import org.opencastproject.util.RestUtil;
+
+import org.apache.cxf.Bus;
+import org.apache.cxf.BusFactory;
+import org.apache.cxf.binding.BindingFactoryManager;
+import org.apache.cxf.endpoint.Server;
+import org.apache.cxf.jaxrs.JAXRSBindingFactory;
+import org.apache.cxf.jaxrs.JAXRSServerFactoryBean;
+import org.apache.cxf.jaxrs.openapi.OpenApiCustomizer;
+import org.apache.cxf.jaxrs.openapi.OpenApiFeature;
+import org.apache.cxf.jaxrs.provider.json.JSONProvider;
+import org.apache.cxf.logging.FaultListener;
+import org.apache.cxf.transport.servlet.CXFNonSpringServlet;
+import org.apache.hc.core5.http.HttpStatus;
+import org.codehaus.jettison.mapped.Configuration;
+import org.codehaus.jettison.mapped.MappedNamespaceConvention;
+import org.codehaus.jettison.mapped.MappedXMLStreamWriter;
+import org.osgi.framework.Bundle;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.BundleEvent;
+import org.osgi.framework.InvalidSyntaxException;
+import org.osgi.framework.ServiceReference;
+import org.osgi.framework.ServiceRegistration;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Deactivate;
+import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.component.annotations.ReferenceCardinality;
+import org.osgi.service.component.annotations.ReferencePolicy;
+import org.osgi.service.http.HttpService;
+import org.osgi.service.http.whiteboard.HttpWhiteboardConstants;
+import org.osgi.util.tracker.BundleTracker;
+import org.osgi.util.tracker.ServiceTracker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.lang.reflect.Type;
+import java.net.URL;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Dictionary;
+import java.util.HashMap;
+import java.util.Hashtable;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import javax.servlet.Servlet;
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
+import javax.ws.rs.ext.ExceptionMapper;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamWriter;
+
+/**
+ * Listens for JAX-RS annotated services and publishes them to the global URL space using a single shared HttpContext.
+ */
+@Component(
+    immediate = true,
+    service = RestPublisher.class,
+    property = {
+        &quot;service.description=Opencast REST Endpoint Publisher&quot;
+    }
+)
+<span class="nc" id="L102">public class RestPublisher implements RestConstants {</span>
+
+  /** The logger **/
+<span class="nc" id="L105">  protected static final Logger logger = LoggerFactory.getLogger(RestPublisher.class);</span>
+
+  /** A map that sets default xml namespaces in {@link XMLStreamWriter}s */
+  protected static final ConcurrentHashMap&lt;String, String&gt; NAMESPACE_MAP;
+
+<span class="nc" id="L110">  protected List&lt;Object&gt; providers = null;</span>
+
+  static {
+<span class="nc" id="L113">    NAMESPACE_MAP = new ConcurrentHashMap&lt;&gt;();</span>
+<span class="nc" id="L114">    NAMESPACE_MAP.put(&quot;http://www.w3.org/2001/XMLSchema-instance&quot;, &quot;&quot;);</span>
+<span class="nc" id="L115">  }</span>
+
+  /** The rest publisher's OSGI declarative services component context */
+  protected ComponentContext componentContext;
+
+  /** A service tracker that monitors JAX-RS annotated services, (un)publishing servlets as they (dis)appear */
+<span class="nc" id="L121">  protected ServiceTracker&lt;Object, Object&gt; jaxRsTracker = null;</span>
+
+  /**
+   * A bundle tracker that registers StaticResource servlets for bundles with the right headers.
+   */
+<span class="nc" id="L126">  protected BundleTracker&lt;Object&gt; bundleTracker = null;</span>
+
+  /** The base URL for this server */
+  protected String baseServerUri;
+
+  /** The JAX-RS Server */
+  private Server server;
+
+  /** The CXF Bus */
+  private Bus bus;
+
+  private ServiceRegistration&lt;Servlet&gt; servletServiceRegistration;
+
+  private ServiceRegistration&lt;Bus&gt; busServiceRegistration;
+
+  /** The List of JAX-RS resources */
+<span class="nc" id="L142">  private final List&lt;Object&gt; serviceBeans = new CopyOnWriteArrayList&lt;&gt;();</span>
+
+  /** Activates this rest publisher */
+  @SuppressWarnings(&quot;unchecked&quot;)
+  @Activate
+  protected void activate(ComponentContext componentContext) {
+<span class="nc" id="L148">    logger.debug(&quot;activate()&quot;);</span>
+<span class="nc" id="L149">    baseServerUri = componentContext.getBundleContext().getProperty(OpencastConstants.SERVER_URL_PROPERTY);</span>
+<span class="nc" id="L150">    this.componentContext = componentContext;</span>
+<span class="nc" id="L151">    providers = new ArrayList&lt;&gt;();</span>
+
+<span class="nc" id="L153">    JSONProvider jsonProvider = new OpencastJSONProvider();</span>
+<span class="nc" id="L154">    jsonProvider.setIgnoreNamespaces(true);</span>
+<span class="nc" id="L155">    jsonProvider.setNamespaceMap(NAMESPACE_MAP);</span>
+<span class="nc" id="L156">    providers.add(jsonProvider);</span>
+
+<span class="nc" id="L158">    providers.add(new ExceptionMapper&lt;NotFoundException&gt;() {</span>
+      @Override
+      public Response toResponse(NotFoundException e) {
+<span class="nc" id="L161">        return Response</span>
+<span class="nc" id="L162">                .status(HttpStatus.SC_NOT_FOUND)</span>
+<span class="nc" id="L163">                .entity(&quot;The resource you requested does not exist.&quot;)</span>
+<span class="nc" id="L164">                .type(MediaType.TEXT_PLAIN)</span>
+<span class="nc" id="L165">                .build();</span>
+      }
+    });
+<span class="nc" id="L168">    providers.add(new ExceptionMapper&lt;UnauthorizedException&gt;() {</span>
+      @Override
+      public Response toResponse(UnauthorizedException e) {
+<span class="nc" id="L171">        return Response</span>
+<span class="nc" id="L172">                .status(HttpStatus.SC_UNAUTHORIZED)</span>
+<span class="nc" id="L173">                .entity(&quot;unauthorized&quot;)</span>
+<span class="nc" id="L174">                .type(MediaType.TEXT_PLAIN)</span>
+<span class="nc" id="L175">                .build();</span>
+      }
+    });
+
+<span class="nc" id="L179">    this.bus = BusFactory.getDefaultBus();</span>
+
+<span class="nc" id="L181">    busServiceRegistration = componentContext.getBundleContext().registerService(Bus.class, bus, new Hashtable&lt;&gt;());</span>
+
+<span class="nc" id="L183">    RestServlet cxf = new RestServlet();</span>
+<span class="nc" id="L184">    cxf.setBus(bus);</span>
+    try {
+<span class="nc" id="L186">      Dictionary&lt;String, Object&gt; props = new Hashtable&lt;&gt;();</span>
+
+<span class="nc" id="L188">      props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_CONTEXT_SELECT, &quot;(&quot;</span>
+          + HttpWhiteboardConstants.HTTP_WHITEBOARD_CONTEXT_NAME + &quot;=&quot; + RestConstants.HTTP_CONTEXT_ID + &quot;)&quot;);
+<span class="nc" id="L190">      props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_SERVLET_NAME, &quot;/&quot;);</span>
+<span class="nc" id="L191">      props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_SERVLET_PATTERN, &quot;/*&quot;);</span>
+
+<span class="nc" id="L193">      servletServiceRegistration = componentContext.getBundleContext().registerService(Servlet.class, cxf, props);</span>
+<span class="nc" id="L194">    } catch (Exception e) {</span>
+<span class="nc" id="L195">      logger.info(&quot;Problem registering REST endpoint {} : {}&quot;, &quot;/&quot;, e.getMessage());</span>
+<span class="nc" id="L196">      return;</span>
+<span class="nc" id="L197">    }</span>
+
+    try {
+<span class="nc" id="L200">      jaxRsTracker = new JaxRsServiceTracker();</span>
+<span class="nc" id="L201">      bundleTracker = new StaticResourceBundleTracker(componentContext.getBundleContext());</span>
+<span class="nc" id="L202">    } catch (InvalidSyntaxException e) {</span>
+<span class="nc" id="L203">      throw new IllegalStateException(e);</span>
+<span class="nc" id="L204">    }</span>
+<span class="nc" id="L205">    jaxRsTracker.open();</span>
+<span class="nc" id="L206">    bundleTracker.open();</span>
+<span class="nc" id="L207">  }</span>
+
+  /**
+   * Deactivates the rest publisher
+   */
+  @Deactivate
+  protected void deactivate() {
+<span class="nc" id="L214">    logger.debug(&quot;deactivate()&quot;);</span>
+<span class="nc" id="L215">    jaxRsTracker.close();</span>
+<span class="nc" id="L216">    bundleTracker.close();</span>
+<span class="nc" id="L217">    busServiceRegistration.unregister();</span>
+<span class="nc" id="L218">    servletServiceRegistration.unregister();</span>
+<span class="nc" id="L219">  }</span>
+
+  @Reference(policy = ReferencePolicy.DYNAMIC, cardinality = ReferenceCardinality.OPTIONAL)
+  public void bindHttpService(HttpService httpService) {
+<span class="nc" id="L223">    logger.debug(&quot;HttpService registered&quot;);</span>
+<span class="nc" id="L224">    rewire();</span>
+<span class="nc" id="L225">  }</span>
+
+  public void unbindHttpService(HttpService httpService) {
+<span class="nc" id="L228">    logger.debug(&quot;HttpService unregistered&quot;);</span>
+<span class="nc" id="L229">  }</span>
+
+  /**
+   * Creates a REST endpoint for the JAX-RS annotated service.
+   *
+   * @param service
+   *          The service itself
+   * @param servicePath
+   *          The path of the service, used for logging
+   */
+  protected synchronized void createEndpoint(Object service, String servicePath) {
+<span class="nc" id="L240">    serviceBeans.add(service);</span>
+<span class="nc" id="L241">    rewire();</span>
+<span class="nc" id="L242">    logger.info(&quot;Registered REST endpoint at {}&quot;, servicePath);</span>
+<span class="nc" id="L243">  }</span>
+
+  /**
+   * Removes an endpoint
+   *
+   * @param service
+   *          The service itself
+   */
+  protected void destroyEndpoint(Object service) {
+<span class="nc" id="L252">    serviceBeans.remove(service);</span>
+<span class="nc" id="L253">    rewire();</span>
+<span class="nc" id="L254">  }</span>
+
+  private synchronized void rewire() {
+
+<span class="nc bnc" id="L258" title="All 2 branches missed.">    if (serviceBeans.isEmpty()) {</span>
+<span class="nc" id="L259">      logger.info(&quot;No resource classes skip JAX-RS server recreation&quot;);</span>
+<span class="nc" id="L260">      return;</span>
+    }
+
+    // Set up cxf
+<span class="nc" id="L264">    JAXRSServerFactoryBean sf = new JAXRSServerFactoryBean();</span>
+<span class="nc" id="L265">    sf.setBus(bus);</span>
+<span class="nc" id="L266">    sf.setProviders(providers);</span>
+
+<span class="nc" id="L268">    sf.setAddress(&quot;/&quot;);</span>
+
+
+<span class="nc" id="L271">    sf.setProperties(new HashMap&lt;&gt;());</span>
+    // Log faults with the actual request instead of CXF's arbitrary service name
+<span class="nc" id="L273">    sf.getProperties().put(FaultListener.class.getName(), new RestFaultListener());</span>
+<span class="nc" id="L274">    BindingFactoryManager manager = sf.getBus().getExtension(BindingFactoryManager.class);</span>
+<span class="nc" id="L275">    JAXRSBindingFactory factory = new JAXRSBindingFactory();</span>
+<span class="nc" id="L276">    factory.setBus(bus);</span>
+<span class="nc" id="L277">    manager.registerBindingFactory(JAXRSBindingFactory.JAXRS_BINDING_ID, factory);</span>
+
+<span class="nc bnc" id="L279" title="All 2 branches missed.">    if (server != null) {</span>
+<span class="nc" id="L280">      logger.debug(&quot;Destroying JAX-RS server&quot;);</span>
+<span class="nc" id="L281">      server.stop();</span>
+<span class="nc" id="L282">      server.destroy();</span>
+    }
+
+    // Open API config
+<span class="nc" id="L286">    final OpenApiFeature openApiFeature = getOpenApiFeature();</span>
+<span class="nc" id="L287">    sf.getFeatures().add(openApiFeature);</span>
+
+<span class="nc" id="L289">    sf.setServiceBeans(serviceBeans);</span>
+<span class="nc" id="L290">    server = sf.create();</span>
+<span class="nc" id="L291">  }</span>
+
+  private OpenApiFeature getOpenApiFeature() {
+<span class="nc" id="L294">    final OpenApiFeature openApiFeature = new OpenApiFeature();</span>
+<span class="nc" id="L295">    openApiFeature.setContactEmail(&quot;dev@opencast.org&quot;);</span>
+<span class="nc" id="L296">    openApiFeature.setLicense(&quot;Educational Community License, Version 2.0&quot;);</span>
+<span class="nc" id="L297">    openApiFeature.setLicenseUrl(&quot;https://opensource.org/licenses/ecl2.txt&quot;);</span>
+<span class="nc" id="L298">    openApiFeature.setScan(false);</span>
+<span class="nc" id="L299">    openApiFeature.setUseContextBasedConfig(true);</span>
+    // This is a workaround to turn off class scanning as the classgraph dependency has a bug.
+    // The defined class acts as a dummy, is available to the classloader, and has no Jax-rs annotations.
+<span class="nc" id="L302">    openApiFeature.setResourceClasses(Collections.singleton(&quot;io.swagger.v3.jaxrs2.Reader&quot;));</span>
+<span class="nc" id="L303">    OpenApiCustomizer customizer = new OpenApiCustomizer();</span>
+<span class="nc" id="L304">    customizer.setDynamicBasePath(false);</span>
+<span class="nc" id="L305">    openApiFeature.setCustomizer(customizer);</span>
+<span class="nc" id="L306">    openApiFeature.setSupportSwaggerUi(false);</span>
+<span class="nc" id="L307">    return openApiFeature;</span>
+  }
+
+  /**
+   * Extends the CXF JSONProvider for the grand purpose of removing '@' symbols from json and padded jsonp.
+   */
+<span class="nc" id="L313">  protected static class OpencastJSONProvider&lt;T&gt; extends JSONProvider&lt;T&gt; {</span>
+<span class="nc" id="L314">    private static final Charset UTF8 = StandardCharsets.UTF_8;</span>
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    protected XMLStreamWriter createWriter(Object actualObject, Class&lt;?&gt; actualClass, Type genericType, String enc,
+            OutputStream os, boolean isCollection) throws Exception {
+<span class="nc" id="L322">      Configuration c = new Configuration(NAMESPACE_MAP);</span>
+<span class="nc" id="L323">      c.setSupressAtAttributes(true);</span>
+<span class="nc" id="L324">      MappedNamespaceConvention convention = new MappedNamespaceConvention(c);</span>
+<span class="nc" id="L325">      return new MappedXMLStreamWriter(convention, new OutputStreamWriter(os, UTF8)) {</span>
+        @Override
+        public void writeStartElement(String prefix, String local, String uri) throws XMLStreamException {
+<span class="nc" id="L328">          super.writeStartElement(&quot;&quot;, local, &quot;&quot;);</span>
+<span class="nc" id="L329">        }</span>
+
+        @Override
+        public void writeStartElement(String uri, String local) throws XMLStreamException {
+<span class="nc" id="L333">          super.writeStartElement(&quot;&quot;, local, &quot;&quot;);</span>
+<span class="nc" id="L334">        }</span>
+
+        @Override
+        public void setPrefix(String pfx, String uri) throws XMLStreamException {
+<span class="nc" id="L338">        }</span>
+
+        @Override
+        public void setDefaultNamespace(String uri) throws XMLStreamException {
+<span class="nc" id="L342">        }</span>
+      };
+    }
+  }
+
+  /**
+   * A custom ServiceTracker that publishes JAX-RS resources, see {@link RestConstants#SERVICES_FILTER}.
+   */
+  public class JaxRsServiceTracker extends ServiceTracker&lt;Object, Object&gt; {
+
+<span class="nc" id="L352">    JaxRsServiceTracker() throws InvalidSyntaxException {</span>
+<span class="nc" id="L353">      super(componentContext.getBundleContext(),</span>
+<span class="nc" id="L354">              componentContext.getBundleContext().createFilter(SERVICES_FILTER), null);</span>
+<span class="nc" id="L355">    }</span>
+
+    @Override
+    public void removedService(ServiceReference&lt;Object&gt; reference, Object service) {
+<span class="nc" id="L359">      destroyEndpoint(service);</span>
+<span class="nc" id="L360">      super.removedService(reference, service);</span>
+<span class="nc" id="L361">    }</span>
+
+    @Override
+    public Object addingService(ServiceReference&lt;Object&gt; reference) {
+<span class="nc" id="L365">      logger.trace(&quot;Adding jaxrs service {}&quot;, reference);</span>
+<span class="nc" id="L366">      Object service = super.addingService(reference);</span>
+<span class="nc bnc" id="L367" title="All 2 branches missed.">      if (service == null) {</span>
+<span class="nc" id="L368">        logger.info(&quot;JAX-RS service {} has not been instantiated yet, or has already been unregistered. Skipping &quot;</span>
+                + &quot;endpoint creation.&quot;, reference);
+      } else {
+        try {
+<span class="nc" id="L372">          createEndpoint(service, RestUtil.getServicePath(service.getClass()));</span>
+<span class="nc" id="L373">        } catch (IllegalArgumentException e) {</span>
+<span class="nc" id="L374">          logger.warn(&quot;{} was registered as JAX-RS resource, but the service is not annotated with the JAX-RS &quot;</span>
+                  + &quot;@Path annotation&quot;, service);
+<span class="nc" id="L376">        }</span>
+      }
+<span class="nc" id="L378">      return service;</span>
+    }
+  }
+
+  /**
+   * A classloader that delegates to an OSGI bundle for loading resources.
+   */
+  static class StaticResourceClassLoader extends ClassLoader {
+<span class="nc" id="L386">    private Bundle bundle = null;</span>
+
+    StaticResourceClassLoader(Bundle bundle) {
+<span class="nc" id="L389">      super();</span>
+<span class="nc" id="L390">      this.bundle = bundle;</span>
+<span class="nc" id="L391">    }</span>
+
+    @Override
+    public URL getResource(String name) {
+<span class="nc" id="L395">      URL url = bundle.getResource(name);</span>
+<span class="nc" id="L396">      logger.debug(&quot;{} found resource {} from name {}&quot;, this, url, name);</span>
+<span class="nc" id="L397">      return url;</span>
+    }
+  }
+
+  /**
+   * Tracks bundles containing static resources to be exposed via HTTP URLs.
+   */
+  class StaticResourceBundleTracker extends BundleTracker&lt;Object&gt; {
+
+<span class="nc" id="L406">    private final HashMap&lt;Bundle, ServiceRegistration&lt;?&gt;&gt; servlets = new HashMap&lt;&gt;();</span>
+
+    /**
+     * Creates a new StaticResourceBundleTracker.
+     *
+     * @param context
+     *          the bundle context
+     */
+<span class="nc" id="L414">    StaticResourceBundleTracker(BundleContext context) {</span>
+<span class="nc" id="L415">      super(context, Bundle.ACTIVE, null);</span>
+<span class="nc" id="L416">    }</span>
+
+    /**
+     * {@inheritDoc}
+     *
+     * @see org.osgi.util.tracker.BundleTracker#addingBundle(org.osgi.framework.Bundle, org.osgi.framework.BundleEvent)
+     */
+    @Override
+    public Object addingBundle(Bundle bundle, BundleEvent event) {
+<span class="nc" id="L425">      String classpath = bundle.getHeaders().get(RestConstants.HTTP_CLASSPATH);</span>
+<span class="nc" id="L426">      String alias = bundle.getHeaders().get(RestConstants.HTTP_ALIAS);</span>
+<span class="nc" id="L427">      String welcomeFile = bundle.getHeaders().get(RestConstants.HTTP_WELCOME);</span>
+      // Always false if not set to true
+<span class="nc" id="L429">      boolean spaRedirect = Boolean.parseBoolean(bundle.getHeaders().get(RestConstants.HTTP_SPA_REDIRECT));</span>
+
+<span class="nc bnc" id="L431" title="All 4 branches missed.">      if (classpath != null &amp;&amp; alias != null) {</span>
+<span class="nc" id="L432">        Dictionary&lt;String, String&gt; props = new Hashtable&lt;&gt;();</span>
+
+<span class="nc" id="L434">        props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_CONTEXT_SELECT, &quot;(&quot;</span>
+            + HttpWhiteboardConstants.HTTP_WHITEBOARD_CONTEXT_NAME + &quot;=&quot; + RestConstants.HTTP_CONTEXT_ID + &quot;)&quot;);
+<span class="nc" id="L436">        props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_SERVLET_NAME, alias);</span>
+<span class="nc bnc" id="L437" title="All 2 branches missed.">        if (&quot;/&quot;.equals(alias)) {</span>
+<span class="nc" id="L438">          props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_SERVLET_PATTERN, alias);</span>
+        } else {
+<span class="nc" id="L440">          props.put(HttpWhiteboardConstants.HTTP_WHITEBOARD_SERVLET_PATTERN, alias + &quot;/*&quot;);</span>
+        }
+<span class="nc" id="L442">        StaticResource servlet = new StaticResource(new StaticResourceClassLoader(bundle), classpath, alias,</span>
+                welcomeFile, spaRedirect);
+
+        // We use the newly added bundle's context to register this service, so when that bundle shuts down, it brings
+        // down this servlet with it
+<span class="nc" id="L447">        logger.info(&quot;Registering servlet with alias {}&quot;, alias + &quot;/*&quot;);</span>
+
+<span class="nc" id="L449">        ServiceRegistration&lt;?&gt; serviceRegistration = componentContext.getBundleContext()</span>
+<span class="nc" id="L450">                .registerService(Servlet.class.getName(), servlet, props);</span>
+<span class="nc" id="L451">        servlets.put(bundle, serviceRegistration);</span>
+      }
+
+<span class="nc" id="L454">      return super.addingBundle(bundle, event);</span>
+    }
+
+    @Override
+    public void removedBundle(Bundle bundle, BundleEvent event, Object object) {
+<span class="nc" id="L459">      String classpath = bundle.getHeaders().get(RestConstants.HTTP_CLASSPATH);</span>
+<span class="nc" id="L460">      String alias = bundle.getHeaders().get(RestConstants.HTTP_ALIAS);</span>
+<span class="nc bnc" id="L461" title="All 4 branches missed.">      if (classpath != null &amp;&amp; alias != null) {</span>
+<span class="nc" id="L462">        ServiceRegistration&lt;?&gt; serviceRegistration = servlets.get(bundle);</span>
+<span class="nc bnc" id="L463" title="All 2 branches missed.">        if (serviceRegistration != null) {</span>
+<span class="nc" id="L464">          serviceRegistration.unregister();</span>
+<span class="nc" id="L465">          servlets.remove(bundle);</span>
+        }
+      }
+
+<span class="nc" id="L469">      super.removedBundle(bundle, event, object);</span>
+<span class="nc" id="L470">    }</span>
+  }
+
+  /**
+   * An HttpServlet that uses a JAX-RS service to handle requests.
+   */
+  public static class RestServlet extends CXFNonSpringServlet {
+    /** Serialization UID */
+    private static final long serialVersionUID = -8963338160276371426L;
+
+    /**
+     * Default constructor needed by Jetty
+     */
+<span class="nc" id="L483">    public RestServlet() {</span>
+
+<span class="nc" id="L485">    }</span>
+
+    @Override
+    public void destroyBus() {
+      // Do not destroy bus if servlet gets unregistered
+<span class="nc" id="L490">    }</span>
+
+    @Override
+    protected void handleRequest(HttpServletRequest request, HttpServletResponse response) throws ServletException {
+<span class="nc bnc" id="L494" title="All 2 branches missed.">      if (request.getRequestURI().endsWith(&quot;/docs&quot;)) {</span>
+        try {
+<span class="nc" id="L496">          response.sendRedirect(&quot;/docs.html?path=&quot; + request.getServletPath());</span>
+<span class="nc" id="L497">        } catch (IOException e) {</span>
+<span class="nc" id="L498">          logger.error(&quot;Unable to redirect to rest docs:&quot;, e);</span>
+<span class="nc" id="L499">        }</span>
+      } else {
+<span class="nc" id="L501">        super.handleRequest(request, response);</span>
+      }
+<span class="nc" id="L503">    }</span>
+
+  }
+
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>
