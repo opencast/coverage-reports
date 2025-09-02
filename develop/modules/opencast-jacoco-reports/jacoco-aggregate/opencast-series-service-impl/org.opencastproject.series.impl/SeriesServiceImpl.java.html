@@ -1,0 +1,891 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../../jacoco-resources/report.gif" type="image/gif"/><title>SeriesServiceImpl.java</title><link rel="stylesheet" href="../../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../../index.html" class="el_report">Opencast :: jacoco-reports</a> &gt; <a href="../index.html" class="el_bundle">opencast-series-service-impl</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.series.impl</a> &gt; <span class="el_source">SeriesServiceImpl.java</span></div><h1>SeriesServiceImpl.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.series.impl;
+
+import static org.opencastproject.util.EqualsUtil.bothNotNull;
+import static org.opencastproject.util.EqualsUtil.eqListUnsorted;
+import static org.opencastproject.util.RequireUtil.notNull;
+
+import org.opencastproject.authorization.xacml.manager.api.AclServiceFactory;
+import org.opencastproject.authorization.xacml.manager.api.ManagedAcl;
+import org.opencastproject.authorization.xacml.manager.util.AccessInformationUtil;
+import org.opencastproject.mediapackage.EName;
+import org.opencastproject.message.broker.api.series.SeriesItem;
+import org.opencastproject.message.broker.api.update.SeriesUpdateHandler;
+import org.opencastproject.metadata.dublincore.DublinCore;
+import org.opencastproject.metadata.dublincore.DublinCoreByteFormat;
+import org.opencastproject.metadata.dublincore.DublinCoreCatalog;
+import org.opencastproject.metadata.dublincore.DublinCoreValue;
+import org.opencastproject.metadata.dublincore.DublinCoreXmlFormat;
+import org.opencastproject.metadata.dublincore.EncodingSchemeUtils;
+import org.opencastproject.metadata.dublincore.Precision;
+import org.opencastproject.opensearch.api.SearchIndexException;
+import org.opencastproject.opensearch.index.OpenSearchIndex;
+import org.opencastproject.opensearch.index.objects.series.Series;
+import org.opencastproject.opensearch.index.rebuild.AbstractIndexProducer;
+import org.opencastproject.opensearch.index.rebuild.IndexProducer;
+import org.opencastproject.opensearch.index.rebuild.IndexRebuildException;
+import org.opencastproject.opensearch.index.rebuild.IndexRebuildService;
+import org.opencastproject.security.api.AccessControlList;
+import org.opencastproject.security.api.AccessControlParser;
+import org.opencastproject.security.api.Organization;
+import org.opencastproject.security.api.OrganizationDirectoryService;
+import org.opencastproject.security.api.SecurityService;
+import org.opencastproject.security.api.UnauthorizedException;
+import org.opencastproject.security.api.User;
+import org.opencastproject.security.util.SecurityUtil;
+import org.opencastproject.series.api.SeriesException;
+import org.opencastproject.series.api.SeriesService;
+import org.opencastproject.series.impl.persistence.SeriesEntity;
+import org.opencastproject.util.NotFoundException;
+
+import org.apache.commons.lang3.StringUtils;
+import org.osgi.service.component.ComponentContext;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.component.annotations.ReferenceCardinality;
+import org.osgi.service.component.annotations.ReferencePolicy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.xml.sax.SAXException;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
+
+import javax.xml.parsers.ParserConfigurationException;
+
+/**
+ * Implements {@link SeriesService}. Uses {@link SeriesServiceDatabase} for permanent storage and
+ * {@link OpenSearchIndex} for searching.
+ */
+@Component(
+    property = {
+        &quot;service.description=Series Service&quot;
+    },
+    immediate = true,
+    service = { SeriesService.class, IndexProducer.class }
+)
+<span class="fc" id="L99">public class SeriesServiceImpl extends AbstractIndexProducer implements SeriesService {</span>
+
+  /** Logging utility */
+<span class="fc" id="L102">  private static final Logger logger = LoggerFactory.getLogger(SeriesServiceImpl.class);</span>
+
+  private static final String THEME_PROPERTY_NAME = &quot;theme&quot;;
+
+  /** Persistent storage */
+  protected SeriesServiceDatabase persistence;
+
+  /** The security service */
+  protected SecurityService securityService;
+
+  /** The organization directory */
+  protected OrganizationDirectoryService orgDirectory;
+
+  /** The system user name */
+  private String systemUserName;
+
+  /** The OpenSearch index */
+  private OpenSearchIndex index;
+
+  private AclServiceFactory aclServiceFactory;
+
+<span class="fc" id="L123">  private ArrayList&lt;SeriesUpdateHandler&gt; updateHandlers = new ArrayList&lt;&gt;();</span>
+
+  /** OSGi callback for setting persistance. */
+  @Reference
+  public void setPersistence(SeriesServiceDatabase persistence) {
+<span class="fc" id="L128">    this.persistence = persistence;</span>
+<span class="fc" id="L129">  }</span>
+
+  /** OSGi callback for setting the security service. */
+  @Reference
+  public void setSecurityService(SecurityService securityService) {
+<span class="fc" id="L134">    this.securityService = securityService;</span>
+<span class="fc" id="L135">  }</span>
+
+  /** OSGi callback for setting the organization directory service. */
+  @Reference
+  public void setOrgDirectory(OrganizationDirectoryService orgDirectory) {
+<span class="nc" id="L140">    this.orgDirectory = orgDirectory;</span>
+<span class="nc" id="L141">  }</span>
+
+  /** OSGi callbacks for settings and removing handlers. */
+  @Reference(
+      policy = ReferencePolicy.DYNAMIC,
+      cardinality = ReferenceCardinality.MULTIPLE,
+      unbind = &quot;removeMessageHandler&quot;
+  )
+  public void addMessageHandler(SeriesUpdateHandler handler) {
+<span class="fc" id="L150">    this.updateHandlers.add(handler);</span>
+<span class="fc" id="L151">  }</span>
+
+  public void removeMessageHandler(SeriesUpdateHandler handler) {
+<span class="nc" id="L154">    this.updateHandlers.remove(handler);</span>
+<span class="nc" id="L155">  }</span>
+
+  /** OSGi callbacks for setting the OpenSearch index. */
+  @Reference
+  public void setOpenSearchIndex(OpenSearchIndex index) {
+<span class="fc" id="L160">    this.index = index;</span>
+<span class="fc" id="L161">  }</span>
+
+  @Reference
+  public void setAclServiceFactory(AclServiceFactory aclServiceFactory) {
+<span class="nc" id="L165">    this.aclServiceFactory = aclServiceFactory;</span>
+<span class="nc" id="L166">  }</span>
+
+  /**
+   * Activates Series Service. Checks whether we are using synchronous or asynchronous indexing. If
+   * asynchronous is used, Executor service is set. If index is empty, persistent storage is queried
+   * if it contains any series. If that is the case, series are retrieved and indexed.
+   */
+  @Activate
+  public void activate(ComponentContext cc) throws Exception {
+<span class="fc" id="L175">    logger.info(&quot;Activating Series Service&quot;);</span>
+<span class="fc" id="L176">    systemUserName = cc.getBundleContext().getProperty(SecurityUtil.PROPERTY_KEY_SYS_USER);</span>
+<span class="fc" id="L177">  }</span>
+
+  @Override
+  public DublinCoreCatalog updateSeries(DublinCoreCatalog dc) throws SeriesException, UnauthorizedException {
+    try {
+<span class="fc" id="L182">      Optional&lt;DublinCoreCatalog&gt; dublinCoreOpt = isNew(notNull(dc, &quot;dc&quot;));</span>
+<span class="pc bpc" id="L183" title="1 of 2 branches missed.">      if (dublinCoreOpt.isPresent()) {</span>
+<span class="fc" id="L184">        DublinCoreCatalog dublinCore = dublinCoreOpt.get();</span>
+<span class="fc" id="L185">        final String id = dublinCore.getFirst(DublinCore.PROPERTY_IDENTIFIER);</span>
+
+<span class="fc bfc" id="L187" title="All 2 branches covered.">        if (!dublinCore.hasValue(DublinCore.PROPERTY_CREATED)) {</span>
+<span class="fc" id="L188">          DublinCoreValue date = EncodingSchemeUtils.encodeDate(new Date(), Precision.Minute);</span>
+<span class="fc" id="L189">          dublinCore.set(DublinCore.PROPERTY_CREATED, date);</span>
+<span class="fc" id="L190">          logger.debug(&quot;Setting series creation date to '{}'&quot;, date.getValue());</span>
+        }
+
+<span class="pc bpc" id="L193" title="1 of 2 branches missed.">        if (dublinCore.hasValue(DublinCore.PROPERTY_TITLE)) {</span>
+<span class="pc bpc" id="L194" title="1 of 2 branches missed.">          if (dublinCore.getFirst(DublinCore.PROPERTY_TITLE).length() &gt; 255) {</span>
+<span class="nc" id="L195">            dublinCore.set(DublinCore.PROPERTY_TITLE, dublinCore.getFirst(DublinCore.PROPERTY_TITLE).substring(0, 255));</span>
+<span class="nc" id="L196">            logger.warn(&quot;Title was longer than 255 characters. Cutting excess off.&quot;);</span>
+          }
+        }
+
+<span class="fc" id="L200">        logger.debug(&quot;Updating series {}&quot;, id);</span>
+        // update API index
+<span class="fc" id="L202">        updateSeriesMetadataInIndex(id, dublinCore);</span>
+
+        // Make sure store to persistence comes after index, return value can be null
+<span class="fc" id="L205">        DublinCoreCatalog updated = persistence.storeSeries(dublinCore);</span>
+
+        // still sent for other asynchronous updates
+<span class="fc" id="L208">        triggerEventHandlers(SeriesItem.updateCatalog(dublinCore));</span>
+<span class="fc bfc" id="L209" title="All 2 branches covered.">        return (updated == null) ? null : dublinCore;</span>
+      }
+<span class="nc" id="L211">      return dc;</span>
+<span class="fc" id="L212">    } catch (UnauthorizedException e) {</span>
+<span class="fc" id="L213">      throw e;</span>
+<span class="nc" id="L214">    } catch (Exception e) {</span>
+<span class="nc" id="L215">      throw new SeriesException(e);</span>
+    }
+  }
+
+  /** Check if &lt;code&gt;dc&lt;/code&gt; is new and, if so, return an updated version ready to store. */
+  private Optional&lt;DublinCoreCatalog&gt; isNew(DublinCoreCatalog dc) throws SeriesServiceDatabaseException,
+            UnauthorizedException {
+<span class="fc" id="L222">    final String id = dc.getFirst(DublinCore.PROPERTY_IDENTIFIER);</span>
+<span class="fc bfc" id="L223" title="All 2 branches covered.">    if (id != null) {</span>
+      try {
+<span class="pc bpc" id="L225" title="1 of 2 branches missed.">        return equals(persistence.getSeries(id), dc) ? Optional.empty() : Optional.of(dc);</span>
+<span class="fc" id="L226">      } catch (NotFoundException e) {</span>
+<span class="fc" id="L227">        return Optional.of(dc);</span>
+      }
+    } else {
+<span class="fc" id="L230">      logger.info(&quot;Series Dublin Core does not contain identifier, generating one&quot;);</span>
+<span class="fc" id="L231">      dc.set(DublinCore.PROPERTY_IDENTIFIER, UUID.randomUUID().toString());</span>
+<span class="fc" id="L232">      return Optional.of(dc);</span>
+    }
+  }
+
+  @Override
+  public boolean updateAccessControl(final String seriesId, final AccessControlList accessControl)
+          throws NotFoundException, SeriesException, UnauthorizedException {
+<span class="fc" id="L239">    return updateAccessControl(seriesId, accessControl, false);</span>
+  }
+
+  // todo method signature does not fit the three different possible return values
+  @Override
+  public boolean updateAccessControl(final String seriesId, final AccessControlList accessControl,
+          boolean overrideEpisodeAcl)
+          throws NotFoundException, SeriesException, UnauthorizedException {
+<span class="pc bpc" id="L247" title="1 of 2 branches missed.">    if (StringUtils.isEmpty(seriesId)) {</span>
+<span class="nc" id="L248">      throw new IllegalArgumentException(&quot;Series ID parameter must not be null or empty.&quot;);</span>
+    }
+<span class="pc bpc" id="L250" title="1 of 2 branches missed.">    if (accessControl == null) {</span>
+<span class="nc" id="L251">      throw new IllegalArgumentException(&quot;ACL parameter must not be null&quot;);</span>
+    }
+
+<span class="fc" id="L254">    boolean updated = false;</span>
+<span class="fc" id="L255">    logger.debug(&quot;Updating ACL of series {}&quot;, seriesId);</span>
+    try {
+<span class="pc bpc" id="L257" title="3 of 4 branches missed.">      if (needsUpdate(seriesId, accessControl) || overrideEpisodeAcl) {</span>
+<span class="fc" id="L258">        updated = persistence.storeSeriesAccessControl(seriesId, accessControl);</span>
+        //update OpenSearch index
+<span class="fc" id="L260">        updateSeriesAclInIndex(seriesId, accessControl);</span>
+        // still sent for other asynchronous updates
+<span class="fc" id="L262">        triggerEventHandlers(SeriesItem.updateAcl(seriesId, accessControl, overrideEpisodeAcl));</span>
+
+<span class="fc" id="L264">        return updated;</span>
+      } else {
+        // TODO: not the right return code!
+<span class="nc" id="L267">        return true;</span>
+      }
+<span class="nc" id="L269">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L270">      logger.error(&quot;Could not update series {} with access control rules&quot;, seriesId, e);</span>
+<span class="nc" id="L271">      throw new SeriesException(e);</span>
+    }
+  }
+
+  /** Check if &lt;code&gt;acl&lt;/code&gt; needs to be updated for the given series. */
+  private boolean needsUpdate(String seriesId, AccessControlList acl) throws SeriesException,
+            UnauthorizedException {
+    try {
+<span class="pc bpc" id="L279" title="1 of 2 branches missed.">      return !equals(persistence.getAccessControlList(seriesId), acl);</span>
+<span class="fc" id="L280">    } catch (NotFoundException e) {</span>
+<span class="fc" id="L281">      return true;</span>
+<span class="nc" id="L282">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L283">      throw new SeriesException(e);</span>
+    }
+  }
+
+  /*
+   * (non-Javadoc)
+   *
+   * @see org.opencastproject.series.api.SeriesService#deleteSeries(java.lang.String)
+   */
+  @Override
+  public void deleteSeries(final String seriesID) throws SeriesException, NotFoundException {
+    try {
+<span class="fc" id="L295">      persistence.deleteSeries(seriesID);</span>
+      // remove from OpenSearch index
+<span class="fc" id="L297">      removeSeriesFromIndex(seriesID);</span>
+      // still sent for other asynchronous updates
+<span class="fc" id="L299">      triggerEventHandlers(SeriesItem.delete(seriesID));</span>
+<span class="nc" id="L300">    } catch (SeriesServiceDatabaseException e1) {</span>
+<span class="nc" id="L301">      logger.error(&quot;Could not delete series with id {} from persistence storage&quot;, seriesID);</span>
+<span class="nc" id="L302">      throw new SeriesException(e1);</span>
+<span class="fc" id="L303">    }</span>
+<span class="fc" id="L304">  }</span>
+
+  @Override
+  public DublinCoreCatalog getSeries(String seriesID)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+    try {
+<span class="fc" id="L310">      return persistence.getSeries(seriesID);</span>
+<span class="nc" id="L311">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L312">      logger.error(&quot;Failed to execute search query: {}&quot;, e.getMessage());</span>
+<span class="nc" id="L313">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public List&lt;org.opencastproject.series.api.Series&gt; getAllForAdministrativeRead(
+      Date from,
+      Optional&lt;Date&gt; to,
+      int limit
+  ) throws SeriesException, UnauthorizedException {
+    try {
+<span class="nc" id="L324">      return persistence.getAllForAdministrativeRead(from, to, limit);</span>
+<span class="nc" id="L325">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L326">      String msg = String.format(</span>
+          &quot;Exception while reading all series in range %s to %s from persistence storage&quot;,
+          from,
+          to
+      );
+<span class="nc" id="L331">      throw new SeriesException(msg, e);</span>
+    }
+  }
+
+  public AccessControlList getSeriesAccessControl(String seriesID)
+          throws NotFoundException, SeriesException, UnauthorizedException {
+    try {
+<span class="fc" id="L338">      return persistence.getAccessControlList(seriesID);</span>
+<span class="nc" id="L339">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L340">      throw new SeriesException(&quot;Failed to execute search query&quot;, e);</span>
+    }
+  }
+
+  @Override
+  public int getSeriesCount() throws SeriesException {
+    try {
+<span class="nc" id="L347">      return persistence.countSeries();</span>
+<span class="nc" id="L348">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L349">      throw new SeriesException(&quot;Failed to execute search query&quot;, e);</span>
+    }
+  }
+
+  @Override
+  public Map&lt;String, String&gt; getSeriesProperties(String seriesID)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+    try {
+<span class="nc" id="L357">      return persistence.getSeriesProperties(seriesID);</span>
+<span class="nc" id="L358">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L359">      throw new SeriesException(String.format(&quot;Failed to get series properties for series with id '%s'&quot;, seriesID), e);</span>
+    }
+  }
+
+  @Override
+  public String getSeriesProperty(String seriesID, String propertyName)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+    try {
+<span class="fc" id="L367">      return persistence.getSeriesProperty(seriesID, propertyName);</span>
+<span class="nc" id="L368">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L369">      String msg = String.format(</span>
+              &quot;Failed to get series property for series with series id '%s' and property name '%s'&quot;,
+              seriesID,
+              propertyName
+      );
+<span class="nc" id="L374">      throw new SeriesException(msg, e);</span>
+    }
+  }
+
+  @Override
+  public void updateSeriesProperty(String seriesID, String propertyName, String propertyValue)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+    try {
+<span class="fc" id="L382">      persistence.updateSeriesProperty(seriesID, propertyName, propertyValue);</span>
+
+      // update OpenSearch index
+<span class="pc bpc" id="L385" title="1 of 2 branches missed.">      if (propertyName.equals(THEME_PROPERTY_NAME)) {</span>
+<span class="nc" id="L386">        updateThemePropertyInIndex(seriesID, Optional.ofNullable(propertyValue));</span>
+      }
+<span class="nc" id="L388">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L389">      String msg = String.format(</span>
+              &quot;Failed to get series property for series with series id '%s' and property name '%s' and value '%s'&quot;,
+              seriesID,
+              propertyName,
+              propertyValue
+      );
+<span class="nc" id="L395">      throw new SeriesException(msg, e);</span>
+<span class="fc" id="L396">    }</span>
+<span class="fc" id="L397">  }</span>
+
+  @Override
+  public void deleteSeriesProperty(String seriesID, String propertyName)
+          throws SeriesException, NotFoundException, UnauthorizedException {
+    try {
+<span class="nc" id="L403">      persistence.deleteSeriesProperty(seriesID, propertyName);</span>
+
+      // update OpenSearch index
+<span class="nc bnc" id="L406" title="All 2 branches missed.">      if (propertyName.equals(THEME_PROPERTY_NAME)) {</span>
+<span class="nc" id="L407">        updateThemePropertyInIndex(seriesID, Optional.empty());</span>
+      }
+<span class="nc" id="L409">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L410">      String msg = String.format(</span>
+              &quot;Failed to delete series property for series with series id '%s' and property name '%s'&quot;,
+              seriesID,
+              propertyName
+      );
+<span class="nc" id="L415">      throw new SeriesException(msg, e);</span>
+<span class="nc" id="L416">    }</span>
+<span class="nc" id="L417">  }</span>
+
+  /**
+   * Define equality on DublinCoreCatalogs. Two DublinCores are considered equal if they have the same properties and if
+   * each property has the same values in the same order.
+   * &lt;p&gt;
+   * Note: As long as http://opencast.jira.com/browse/MH-8759 is not fixed, the encoding scheme of values is not
+   * considered.
+   * &lt;p&gt;
+   * Implementation Note: DublinCores should not be compared by their string serialization since the ordering of
+   * properties is not defined and cannot be guaranteed between serializations.
+   */
+  public static boolean equals(DublinCoreCatalog a, DublinCoreCatalog b) {
+<span class="fc" id="L430">    final Map&lt;EName, List&lt;DublinCoreValue&gt;&gt; av = a.getValues();</span>
+<span class="fc" id="L431">    final Map&lt;EName, List&lt;DublinCoreValue&gt;&gt; bv = b.getValues();</span>
+<span class="pc bpc" id="L432" title="1 of 2 branches missed.">    if (av.size() == bv.size()) {</span>
+<span class="pc bpc" id="L433" title="1 of 2 branches missed.">      for (Map.Entry&lt;EName, List&lt;DublinCoreValue&gt;&gt; ave : av.entrySet()) {</span>
+<span class="fc bfc" id="L434" title="All 2 branches covered.">        if (!Objects.equals(ave.getValue(), bv.get(ave.getKey()))) {</span>
+<span class="fc" id="L435">          return false;</span>
+        }
+<span class="fc" id="L437">      }</span>
+<span class="nc" id="L438">      return true;</span>
+    } else {
+<span class="nc" id="L440">      return false;</span>
+    }
+  }
+
+  /**
+   * Define equality on AccessControlLists. Two AccessControlLists are considered equal if they contain the exact same
+   * entries no matter in which order.
+   */
+  public static boolean equals(AccessControlList a, AccessControlList b) {
+<span class="pc bpc" id="L449" title="1 of 4 branches missed.">    return bothNotNull(a, b) &amp;&amp; eqListUnsorted(a.getEntries(), b.getEntries());</span>
+  }
+
+  @Override
+  public Optional&lt;Map&lt;String, byte[]&gt;&gt; getSeriesElements(String seriesId) throws SeriesException {
+    try {
+<span class="nc" id="L455">      return persistence.getSeriesElements(seriesId);</span>
+<span class="nc" id="L456">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L457">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public Optional&lt;byte[]&gt; getSeriesElementData(String seriesId, String type) throws SeriesException {
+    try {
+<span class="fc" id="L464">      return persistence.getSeriesElement(seriesId, type);</span>
+<span class="nc" id="L465">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L466">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public boolean updateExtendedMetadata(String seriesId, String type, DublinCoreCatalog dc) throws SeriesException {
+    try {
+<span class="nc" id="L473">      final byte[] data = dc.toXmlString().getBytes(&quot;UTF-8&quot;);</span>
+<span class="nc" id="L474">      boolean successful = updateSeriesElement(seriesId, type, data);</span>
+<span class="nc bnc" id="L475" title="All 2 branches missed.">      if (successful) {</span>
+<span class="nc" id="L476">        updateSeriesExtendedMetadataInIndex(seriesId, dc, type);</span>
+      }
+<span class="nc" id="L478">      return successful;</span>
+<span class="nc" id="L479">    } catch (IOException e) {</span>
+<span class="nc" id="L480">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public boolean updateSeriesElement(String seriesId, String type, byte[] data) throws SeriesException {
+    try {
+<span class="fc" id="L487">      boolean elementExisted = persistence.existsSeriesElement(seriesId, type);</span>
+<span class="fc" id="L488">      boolean elementChanged = persistence.storeSeriesElement(seriesId, type, data);</span>
+<span class="pc bpc" id="L489" title="1 of 4 branches missed.">      if (elementExisted &amp;&amp; elementChanged) {</span>
+<span class="fc" id="L490">        triggerEventHandlers(SeriesItem.updateElement(seriesId, type, new String(data, StandardCharsets.UTF_8)));</span>
+      }
+<span class="fc" id="L492">      return elementChanged;</span>
+<span class="nc" id="L493">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L494">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public boolean deleteSeriesElement(String seriesId, String type) throws SeriesException {
+    try {
+<span class="fc bfc" id="L501" title="All 2 branches covered.">      if (persistence.existsSeriesElement(seriesId, type)) {</span>
+<span class="fc" id="L502">        boolean successful = persistence.deleteSeriesElement(seriesId, type);</span>
+<span class="pc bpc" id="L503" title="1 of 2 branches missed.">        if (successful) {</span>
+<span class="fc" id="L504">          removeSeriesExtendedMetadataFromIndex(seriesId, type);</span>
+        }
+<span class="fc" id="L506">        return  successful;</span>
+      } else {
+<span class="fc" id="L508">        return false;</span>
+      }
+<span class="nc" id="L510">    } catch (SeriesServiceDatabaseException e) {</span>
+<span class="nc" id="L511">      throw new SeriesException(e);</span>
+    }
+  }
+
+  @Override
+  public void repopulate(IndexRebuildService.DataType type) throws IndexRebuildException {
+    try {
+<span class="nc" id="L518">      List&lt;SeriesEntity&gt; databaseSeries = persistence.getAllSeries();</span>
+<span class="nc" id="L519">      final int total = databaseSeries.size();</span>
+<span class="nc" id="L520">      logIndexRebuildBegin(logger, total, &quot;series&quot;);</span>
+<span class="nc" id="L521">      int current = 0;</span>
+<span class="nc" id="L522">      int n = 20;</span>
+<span class="nc" id="L523">      var updatedSeriesRange = new ArrayList&lt;Series&gt;();</span>
+
+<span class="nc bnc" id="L525" title="All 2 branches missed.">      for (SeriesEntity series: databaseSeries) {</span>
+<span class="nc" id="L526">        String seriesId = series.getSeriesId();</span>
+<span class="nc" id="L527">        logger.trace(&quot;Adding series {} for organization {} to the {} index.&quot;, seriesId,</span>
+<span class="nc" id="L528">                series.getOrganization(), index.getIndexName());</span>
+<span class="nc" id="L529">        Organization organization = orgDirectory.getOrganization(series.getOrganization());</span>
+<span class="nc" id="L530">        User systemUser = SecurityUtil.createSystemUser(systemUserName, organization);</span>
+<span class="nc" id="L531">        current++;</span>
+
+<span class="nc" id="L533">        SecurityUtil.runAs(securityService, organization, systemUser,</span>
+              () -&gt; {
+<span class="nc" id="L535">                var updatedSeriesData = Optional.of(</span>
+<span class="nc" id="L536">                    new Series(seriesId, organization.getId(), series.getCreatorName())</span>
+                );
+                try {
+<span class="nc" id="L539">                  DublinCoreCatalog catalog = DublinCoreXmlFormat.read(series.getDublinCoreXML());</span>
+<span class="nc" id="L540">                  updatedSeriesData = getMetadataUpdateFunction(seriesId, catalog, organization.getId())</span>
+<span class="nc" id="L541">                      .apply(updatedSeriesData);</span>
+<span class="nc" id="L542">                } catch (IOException | ParserConfigurationException | SAXException e) {</span>
+<span class="nc" id="L543">                  logger.error(&quot;Could not read dublincore XML of series {}.&quot;, seriesId, e);</span>
+<span class="nc" id="L544">                  return;</span>
+<span class="nc" id="L545">                }</span>
+
+                // remove all extended metadata catalogs first so we get rid of old data
+<span class="nc" id="L548">                updatedSeriesData = getResetExtendedMetadataFunction().apply(updatedSeriesData);</span>
+<span class="nc bnc" id="L549" title="All 2 branches missed.">                for (Map.Entry&lt;String, byte[]&gt; entry: series.getElements().entrySet()) {</span>
+                  try {
+<span class="nc" id="L551">                    DublinCoreCatalog dc = DublinCoreByteFormat.read(entry.getValue());</span>
+
+<span class="nc" id="L553">                    updatedSeriesData = getExtendedMetadataUpdateFunction(seriesId, dc, entry.getKey(),</span>
+<span class="nc" id="L554">                            organization.getId()).apply(updatedSeriesData);</span>
+
+<span class="nc" id="L556">                  } catch (IOException | ParserConfigurationException | SAXException e) {</span>
+<span class="nc" id="L557">                    logger.error(&quot;Could not parse series element {} of series {} as a dublin core catalog, skipping.&quot;,</span>
+<span class="nc" id="L558">                            entry.getKey(), seriesId, e);</span>
+<span class="nc" id="L559">                  }</span>
+<span class="nc" id="L560">                }</span>
+
+<span class="nc" id="L562">                String aclStr = series.getAccessControl();</span>
+<span class="nc bnc" id="L563" title="All 2 branches missed.">                if (StringUtils.isNotBlank(aclStr)) {</span>
+                  try {
+<span class="nc" id="L565">                    AccessControlList acl = AccessControlParser.parseAcl(aclStr);</span>
+<span class="nc" id="L566">                    updatedSeriesData = getAclUpdateFunction(seriesId, acl, organization.getId())</span>
+<span class="nc" id="L567">                        .apply(updatedSeriesData);</span>
+<span class="nc" id="L568">                  } catch (Exception ex) {</span>
+<span class="nc" id="L569">                    logger.error(&quot;Unable to parse ACL of series {}.&quot;, seriesId, ex);</span>
+<span class="nc" id="L570">                  }</span>
+                }
+
+                try {
+<span class="nc" id="L574">                  Map&lt;String, String&gt; properties = persistence.getSeriesProperties(seriesId);</span>
+<span class="nc" id="L575">                  updatedSeriesData = getThemePropertyUpdateFunction(seriesId,</span>
+<span class="nc" id="L576">                          Optional.ofNullable(properties.get(THEME_PROPERTY_NAME)), organization.getId())</span>
+<span class="nc" id="L577">                      .apply(updatedSeriesData);</span>
+<span class="nc" id="L578">                } catch (NotFoundException | SeriesServiceDatabaseException | UnauthorizedException e) {</span>
+<span class="nc" id="L579">                  logger.error(&quot;Error reading properties of series {}&quot;, seriesId, e);</span>
+<span class="nc" id="L580">                }</span>
+<span class="nc" id="L581">                updatedSeriesRange.add(updatedSeriesData.get());</span>
+
+<span class="nc" id="L583">              });</span>
+
+<span class="nc bnc" id="L585" title="All 4 branches missed.">        if (updatedSeriesRange.size() &gt;= n || current &gt;= databaseSeries.size()) {</span>
+          // do the actual index update
+<span class="nc" id="L587">          index.bulkSeriesUpdate(updatedSeriesRange);</span>
+<span class="nc" id="L588">          logIndexRebuildProgress(logger, total, current, n);</span>
+<span class="nc" id="L589">          updatedSeriesRange.clear();</span>
+        }
+<span class="nc" id="L591">      }</span>
+<span class="nc" id="L592">    } catch (Exception e) {</span>
+<span class="nc" id="L593">      logIndexRebuildError(logger, e);</span>
+<span class="nc" id="L594">      throw new IndexRebuildException(getService(), e);</span>
+<span class="nc" id="L595">    }</span>
+<span class="nc" id="L596">  }</span>
+
+  private void triggerEventHandlers(SeriesItem item) {
+<span class="pc bpc" id="L599" title="1 of 2 branches missed.">    while (updateHandlers.size() != 1) {</span>
+<span class="nc" id="L600">      logger.warn(&quot;Expecting 1 handler, but {} are registered.  Waiting 10s then retrying...&quot;, updateHandlers.size());</span>
+      try {
+<span class="nc" id="L602">        Thread.sleep(10000L);</span>
+<span class="nc" id="L603">      } catch (InterruptedException e) { /* swallow this, nothing to do */ }</span>
+    }
+<span class="fc bfc" id="L605" title="All 2 branches covered.">    for (SeriesUpdateHandler handler : updateHandlers) {</span>
+<span class="fc" id="L606">      handler.execute(item);</span>
+<span class="fc" id="L607">    }</span>
+<span class="fc" id="L608">  }</span>
+
+  @Override
+  public IndexRebuildService.Service getService() {
+<span class="nc" id="L612">    return IndexRebuildService.Service.Series;</span>
+  }
+
+  /**
+   * Remove series from OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   */
+  private void removeSeriesFromIndex(String seriesId) {
+<span class="fc" id="L622">    Organization organization = securityService.getOrganization();</span>
+<span class="fc" id="L623">    logger.debug(&quot;Removing series {} from the {} index.&quot;, seriesId, index.getIndexName());</span>
+
+    try {
+<span class="fc" id="L626">      index.deleteSeries(seriesId, organization);</span>
+<span class="fc" id="L627">      logger.debug(&quot;Series {} removed from the {} index.&quot;, seriesId, index.getIndexName());</span>
+<span class="nc" id="L628">    } catch (SearchIndexException e) {</span>
+<span class="nc" id="L629">      logger.error(&quot;Series {} couldn't be removed from the {} index.&quot;, seriesId, index.getIndexName(), e);</span>
+<span class="fc" id="L630">    }</span>
+<span class="fc" id="L631">  }</span>
+
+  /**
+   * Remove series extended metadata from OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param type
+   *          The type of extended metadata to remove
+   */
+  private void removeSeriesExtendedMetadataFromIndex(String seriesId, String type) {
+<span class="fc" id="L642">    Organization organization = securityService.getOrganization();</span>
+<span class="fc" id="L643">    logger.debug(&quot;Removing extended metadata of series {} from the {} index.&quot;, seriesId, index.getIndexName());</span>
+
+    // update series
+<span class="fc" id="L646">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction = (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc bnc" id="L647" title="All 2 branches missed.">      if (seriesOpt.isPresent()) {</span>
+<span class="nc" id="L648">        Series series = seriesOpt.get();</span>
+<span class="nc" id="L649">        series.removeExtendedMetadata(type);</span>
+<span class="nc" id="L650">        return Optional.of(series);</span>
+      }
+<span class="nc" id="L652">      return Optional.empty();</span>
+    };
+<span class="fc" id="L654">    updateSeriesInIndex(seriesId, organization, updateFunction);</span>
+<span class="fc" id="L655">  }</span>
+
+  /**
+   * Update series extended metadata in OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param dc
+   *          The dublin core catalog
+   * @param type
+   *          The type of dublin core catalog
+   */
+  private void updateSeriesExtendedMetadataInIndex(String seriesId, DublinCoreCatalog dc,
+          String type) {
+<span class="nc" id="L669">    Organization organization = securityService.getOrganization();</span>
+<span class="nc" id="L670">    logger.debug(&quot;Updating extended metadata of series {} in the {} index.&quot;, seriesId, index.getIndexName());</span>
+
+    // update series
+<span class="nc" id="L673">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction =</span>
+<span class="nc" id="L674">            getExtendedMetadataUpdateFunction(seriesId, dc, type, organization.getId());</span>
+<span class="nc" id="L675">    updateSeriesInIndex(seriesId, organization, updateFunction);</span>
+<span class="nc" id="L676">  }</span>
+
+  /**
+   * Get the function to reset the extended metadata for a series in an OpenSearch index.
+   *
+   * @return the function to do the update
+   */
+  private Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; getResetExtendedMetadataFunction() {
+<span class="nc" id="L684">    return (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc bnc" id="L685" title="All 2 branches missed.">      if (seriesOpt.isPresent()) {</span>
+<span class="nc" id="L686">        Series series = seriesOpt.get();</span>
+<span class="nc" id="L687">        series.resetExtendedMetadata();</span>
+<span class="nc" id="L688">        return Optional.of(series);</span>
+      }
+<span class="nc" id="L690">      return Optional.empty();</span>
+    };
+  }
+
+  /**
+   * Get the function to update the extended metadata for a series in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param dc
+   *          The dublin core catalog
+   * @param type
+   *          The type of dublin core catalog
+   * @param orgId
+   *          The id of the current organization
+   * @return the function to do the update
+   */
+  private Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; getExtendedMetadataUpdateFunction(String seriesId,
+          DublinCoreCatalog dc, String type, String orgId) {
+<span class="nc" id="L709">    return (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc" id="L710">      Series series = seriesOpt.orElse(new Series(seriesId, orgId));</span>
+
+<span class="nc" id="L712">      Map&lt;String, List&lt;String&gt;&gt; map = new HashMap();</span>
+<span class="nc" id="L713">      Set&lt;EName&gt; eNames = dc.getProperties();</span>
+<span class="nc bnc" id="L714" title="All 2 branches missed.">      for (EName eName: eNames) {</span>
+<span class="nc" id="L715">        String name = eName.getLocalName();</span>
+<span class="nc" id="L716">        List&lt;String&gt; values = dc.get(eName, DublinCore.LANGUAGE_ANY);</span>
+<span class="nc" id="L717">        map.put(name, values);</span>
+<span class="nc" id="L718">      }</span>
+<span class="nc" id="L719">      series.setExtendedMetadata(type, map);</span>
+<span class="nc" id="L720">      return Optional.of(series);</span>
+    };
+  }
+
+  /**
+   * Update series metadata in OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param dc
+   *          The dublin core catalog
+   */
+  private void updateSeriesMetadataInIndex(String seriesId, DublinCoreCatalog dc) {
+<span class="fc" id="L733">    Organization organization = securityService.getOrganization();</span>
+<span class="fc" id="L734">    logger.debug(&quot;Updating metadata of series {} in the {} index.&quot;, seriesId, index.getIndexName());</span>
+
+    // update series
+<span class="fc" id="L737">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction = getMetadataUpdateFunction(</span>
+        seriesId,
+        dc,
+<span class="fc" id="L740">        organization.getId()</span>
+    );
+<span class="fc" id="L742">    updateSeriesInIndex(seriesId, organization, updateFunction);</span>
+<span class="fc" id="L743">  }</span>
+
+  /**
+   * Get the function to update the metadata for a series in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param dc
+   *          The dublin core catalog
+   * @param orgId
+   *          The id of the current organization
+   * @return the function to do the update
+   */
+  private Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; getMetadataUpdateFunction(String seriesId, DublinCoreCatalog dc,
+          String orgId) {
+<span class="fc" id="L758">    return (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc" id="L759">      Series series = seriesOpt.orElse(new Series(seriesId, orgId, securityService.getUser().getName()));</span>
+<span class="nc" id="L760">      series.setTitle(dc.getFirst(DublinCoreCatalog.PROPERTY_TITLE));</span>
+<span class="nc" id="L761">      series.setDescription(dc.getFirst(DublinCore.PROPERTY_DESCRIPTION));</span>
+<span class="nc" id="L762">      series.setSubject(dc.getFirst(DublinCore.PROPERTY_SUBJECT));</span>
+<span class="nc" id="L763">      series.setLanguage(dc.getFirst(DublinCoreCatalog.PROPERTY_LANGUAGE));</span>
+<span class="nc" id="L764">      series.setLicense(dc.getFirst(DublinCoreCatalog.PROPERTY_LICENSE));</span>
+<span class="nc" id="L765">      series.setRightsHolder(dc.getFirst(DublinCore.PROPERTY_RIGHTS_HOLDER));</span>
+<span class="nc" id="L766">      String createdDateStr = dc.getFirst(DublinCoreCatalog.PROPERTY_CREATED);</span>
+<span class="nc bnc" id="L767" title="All 2 branches missed.">      if (createdDateStr != null) {</span>
+<span class="nc" id="L768">        series.setCreatedDateTime(EncodingSchemeUtils.decodeDate(createdDateStr));</span>
+      }
+<span class="nc" id="L770">      series.setPublishers(dc.get(DublinCore.PROPERTY_PUBLISHER, DublinCore.LANGUAGE_ANY));</span>
+<span class="nc" id="L771">      series.setContributors(dc.get(DublinCore.PROPERTY_CONTRIBUTOR, DublinCore.LANGUAGE_ANY));</span>
+<span class="nc" id="L772">      series.setOrganizers(dc.get(DublinCoreCatalog.PROPERTY_CREATOR, DublinCore.LANGUAGE_ANY));</span>
+<span class="nc" id="L773">      return Optional.of(series);</span>
+    };
+  }
+
+  /**
+   * Update series acl in OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param acl
+   *          The acl to update
+   */
+  private void updateSeriesAclInIndex(String seriesId, AccessControlList acl) {
+<span class="fc" id="L786">    Organization organization = securityService.getOrganization();</span>
+<span class="fc" id="L787">    logger.debug(&quot;Updating ACL of series {} in the {} index.&quot;, seriesId, index.getIndexName());</span>
+<span class="fc" id="L788">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction = getAclUpdateFunction(</span>
+        seriesId,
+        acl,
+<span class="fc" id="L791">        organization.getId()</span>
+    );
+<span class="fc" id="L793">    updateSeriesInIndex(seriesId, organization, updateFunction);</span>
+<span class="fc" id="L794">  }</span>
+
+  /**
+   * Get the function to update the acl for a series in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param acl
+   *          The acl to update
+   * @param orgId
+   *          The id of the current organization
+   * @return the function to do the update
+   */
+  private Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; getAclUpdateFunction(String seriesId, AccessControlList acl,
+          String orgId) {
+<span class="fc" id="L809">    return (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc" id="L810">      Series series = seriesOpt.orElse(new Series(seriesId, orgId));</span>
+
+<span class="nc" id="L812">      List&lt;ManagedAcl&gt; acls = aclServiceFactory.serviceFor(securityService.getOrganization()).getAcls();</span>
+<span class="nc" id="L813">      Optional&lt;ManagedAcl&gt; managedAcl = AccessInformationUtil.matchAcls(acls, acl);</span>
+<span class="nc bnc" id="L814" title="All 2 branches missed.">      if (managedAcl.isPresent()) {</span>
+<span class="nc" id="L815">        series.setManagedAcl(managedAcl.get().getName());</span>
+      }
+
+<span class="nc" id="L818">      series.setAccessPolicy(AccessControlParser.toJsonSilent(acl));</span>
+<span class="nc" id="L819">      return Optional.of(series);</span>
+    };
+  }
+
+  /**
+   * Update series theme property in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param propertyValueOpt
+   *          The value of the property (optional)
+   */
+  private void updateThemePropertyInIndex(String seriesId, Optional&lt;String&gt; propertyValueOpt) {
+<span class="nc" id="L832">    Organization organization = securityService.getOrganization();</span>
+<span class="nc" id="L833">    logger.debug(&quot;Updating theme property of series {} in the {} index.&quot;, seriesId, index.getIndexName());</span>
+<span class="nc" id="L834">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction =</span>
+<span class="nc" id="L835">            getThemePropertyUpdateFunction(seriesId, propertyValueOpt, organization.getId());</span>
+<span class="nc" id="L836">    updateSeriesInIndex(seriesId, organization, updateFunction);</span>
+<span class="nc" id="L837">  }</span>
+
+  /**
+   * Get the function to update the theme property for a series in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param propertyValueOpt
+   *          The value of the property (optional)
+   * @param orgId
+   *          The id of the current organization
+   * @return the function to do the update
+   */
+  private Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; getThemePropertyUpdateFunction(String seriesId,
+          Optional&lt;String&gt; propertyValueOpt, String orgId) {
+<span class="nc" id="L852">    return (Optional&lt;Series&gt; seriesOpt) -&gt; {</span>
+<span class="nc" id="L853">      Series series = seriesOpt.orElse(new Series(seriesId, orgId));</span>
+<span class="nc bnc" id="L854" title="All 2 branches missed.">      if (propertyValueOpt.isPresent()) {</span>
+<span class="nc" id="L855">        series.setTheme(Long.valueOf(propertyValueOpt.get()));</span>
+      } else {
+<span class="nc" id="L857">        series.setTheme(null);</span>
+      }
+<span class="nc" id="L859">      return Optional.of(series);</span>
+    };
+  }
+
+  /**
+   * Update a series in an OpenSearch index.
+   *
+   * @param seriesId
+   *          The series id
+   * @param updateFunctions
+   *          The function(s) to do the actual updating
+   * @param organization
+   *          The id of the current organization
+   * @return the updated series (optional)
+   */
+  @SafeVarargs
+  private  Optional&lt;Series&gt; updateSeriesInIndex(String seriesId, Organization organization,
+          Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt;... updateFunctions) {
+<span class="fc" id="L877">    User user = securityService.getUser();</span>
+<span class="fc" id="L878">    Function&lt;Optional&lt;Series&gt;, Optional&lt;Series&gt;&gt; updateFunction = Arrays.stream(updateFunctions)</span>
+<span class="fc" id="L879">            .reduce(Function.identity(), Function::andThen);</span>
+
+    try {
+<span class="fc" id="L882">      Optional&lt;Series&gt; seriesOpt = index.addOrUpdateSeries(seriesId, updateFunction, organization, user);</span>
+<span class="fc" id="L883">      logger.debug(&quot;Series {} updated in the {} index&quot;, seriesId, index.getIndexName());</span>
+<span class="fc" id="L884">      return seriesOpt;</span>
+<span class="nc" id="L885">    } catch (SearchIndexException e) {</span>
+<span class="nc" id="L886">      logger.error(&quot;Series {} couldn't be updated in the {} index.&quot;, seriesId, index.getIndexName(), e);</span>
+<span class="nc" id="L887">      return Optional.empty();</span>
+    }
+  }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>
