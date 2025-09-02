@@ -1,0 +1,378 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang=""><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../../jacoco-resources/report.gif" type="image/gif"/><title>UrlFetchGuard.java</title><link rel="stylesheet" href="../../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../../index.html" class="el_report">Opencast :: statistics-writer-workflowoperation</a> &gt; <a href="../index.html" class="el_bundle">opencast-common</a> &gt; <a href="index.source.html" class="el_package">org.opencastproject.util</a> &gt; <span class="el_source">UrlFetchGuard.java</span></div><h1>UrlFetchGuard.java</h1><pre class="source lang-java linenums">/*
+ * Licensed to The Apereo Foundation under one or more contributor license
+ * agreements. See the NOTICE file distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ *
+ * The Apereo Foundation licenses this file to you under the Educational
+ * Community License, Version 2.0 (the &quot;License&quot;); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License
+ * at:
+ *
+ *   http://opensource.org/licenses/ecl2.txt
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an &quot;AS IS&quot; BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ *
+ */
+
+package org.opencastproject.util;
+
+import org.opencastproject.security.api.Organization;
+import org.opencastproject.security.api.OrganizationDirectoryService;
+import org.opencastproject.serviceregistry.api.HostRegistration;
+import org.opencastproject.serviceregistry.api.ServiceRegistry;
+import org.opencastproject.systems.OpencastConstants;
+
+import org.apache.commons.lang3.StringUtils;
+import org.apache.http.Header;
+import org.apache.http.HttpHost;
+import org.apache.http.HttpResponse;
+import org.apache.http.HttpStatus;
+import org.apache.http.client.utils.URIUtils;
+import org.apache.http.conn.DnsResolver;
+import org.apache.http.impl.conn.SystemDefaultDnsResolver;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.UnknownHostException;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+
+/**
+ * Guards the fetching of URLs which may have been supplied by a user, so that they cannot be used to make Opencast
+ * read from its own host or from machines on its local networks (server side request forgery).
+ *
+ * &lt;p&gt;Fetching such a URL safely takes three things, which this class provides the pieces for:
+ * &lt;ol&gt;
+ * &lt;li&gt;Only http and https are fetched, see {@link #requireHttp(URI)}.&lt;/li&gt;
+ * &lt;li&gt;The host is resolved and its addresses are checked against a {@link UrlFetchPolicy}. The connection is then
+ * made to the checked addresses only, since the name could resolve to something else when asked again. See
+ * {@link #check(URI)}, whose result is meant to be passed to
+ * {@link org.opencastproject.security.api.TrustedHttpClient#executeWithoutRedirects}.&lt;/li&gt;
+ * &lt;li&gt;Redirects are followed by the caller, which repeats the steps above for every hop. See
+ * {@link #getRedirectTarget(URI, HttpResponse)}.&lt;/li&gt;
+ * &lt;/ol&gt;
+ */
+public final class UrlFetchGuard {
+
+<span class="fc" id="L71">  private static final Logger logger = LoggerFactory.getLogger(UrlFetchGuard.class);</span>
+
+  /** The maximum number of redirects to follow when fetching a URL supplied by a user */
+  public static final int MAX_REDIRECTS = 5;
+
+  /** Resolves a host name to its addresses. */
+  @FunctionalInterface
+  public interface HostResolver {
+    InetAddress[] resolve(String host) throws UnknownHostException;
+  }
+
+  private final UrlFetchPolicy policy;
+  private final HostResolver hostResolver;
+  private final Predicate&lt;HttpHost&gt; exemptHost;
+
+  /**
+   * @param policy
+   *          decides which addresses may be contacted
+   * @param hostResolver
+   *          resolves host names, usually {@code InetAddress::getAllByName}
+   * @param exemptHost
+   *          hosts which are not subject to the policy, usually Opencast's own
+   */
+<span class="fc" id="L94">  public UrlFetchGuard(UrlFetchPolicy policy, HostResolver hostResolver, Predicate&lt;HttpHost&gt; exemptHost) {</span>
+<span class="fc" id="L95">    this.policy = policy;</span>
+<span class="fc" id="L96">    this.hostResolver = hostResolver;</span>
+<span class="fc" id="L97">    this.exemptHost = exemptHost;</span>
+<span class="fc" id="L98">  }</span>
+
+  /**
+   * Verify that a URL only uses a scheme which is fetched over the network. Note that the scheme is compared case
+   * insensitively and that opaque URIs (e.g. &quot;jar:http://host/a.jar!/b.xml&quot;) are rejected: both would otherwise slip
+   * past a check while still being resolved by java.net.URL.
+   *
+   * @throws IOException
+   *           if the URL is not an http(s) URL
+   */
+  public static void requireHttp(URI uri) throws IOException {
+<span class="fc bfc" id="L109" title="All 2 branches covered.">    final String scheme = uri.getScheme() == null ? &quot;&quot; : uri.getScheme().toLowerCase(Locale.ROOT);</span>
+<span class="fc bfc" id="L110" title="All 6 branches covered.">    if (uri.isOpaque() || !(&quot;http&quot;.equals(scheme) || &quot;https&quot;.equals(scheme))) {</span>
+<span class="fc" id="L111">      throw new IOException(&quot;Refusing to fetch content from URI with scheme '&quot; + scheme + &quot;'&quot;);</span>
+    }
+<span class="fc" id="L113">  }</span>
+
+  /**
+   * Verify that a URL may be fetched, ie that it does not point at an address the fetch policy blocks.
+   *
+   * @return the resolver to use for fetching the URL, which yields the addresses that have been checked and nothing
+   *         else
+   * @throws IOException
+   *           if the host cannot be resolved or any of its addresses is blocked
+   */
+  public DnsResolver check(URI uri) throws IOException {
+    // Determine the host the same way the HTTP client does, so that the host which is checked is the host which is
+    // contacted. This also covers host names java.net.URI does not accept, eg those containing an underscore.
+<span class="fc" id="L126">    final HttpHost target = URIUtils.extractHost(uri);</span>
+<span class="pc bpc" id="L127" title="1 of 4 branches missed.">    if (target == null || StringUtils.isBlank(target.getHostName())) {</span>
+<span class="fc" id="L128">      throw new IOException(&quot;Refusing to fetch &quot; + uri + &quot;: the URL has no host&quot;);</span>
+    }
+<span class="fc" id="L130">    final String host = target.getHostName();</span>
+<span class="fc bfc" id="L131" title="All 2 branches covered.">    if (exemptHost.test(target)) {</span>
+<span class="fc" id="L132">      logger.debug(&quot;Not checking {} against the fetch policy since its host is exempt&quot;, uri);</span>
+<span class="fc" id="L133">      return SystemDefaultDnsResolver.INSTANCE;</span>
+    }
+
+    final InetAddress[] addresses;
+    try {
+<span class="fc" id="L138">      addresses = hostResolver.resolve(host);</span>
+<span class="nc" id="L139">    } catch (UnknownHostException e) {</span>
+<span class="nc" id="L140">      throw new IOException(&quot;Refusing to fetch &quot; + uri + &quot;: unable to resolve &quot; + host, e);</span>
+<span class="fc" id="L141">    }</span>
+
+    // A host is rejected if any of its addresses is blocked, so that a name resolving to both an allowed and a
+    // blocked address cannot be used to reach the latter.
+<span class="fc bfc" id="L145" title="All 2 branches covered.">    for (InetAddress address : addresses) {</span>
+<span class="fc bfc" id="L146" title="All 2 branches covered.">      if (!policy.isAllowed(address)) {</span>
+<span class="fc" id="L147">        logger.warn(&quot;Refusing to fetch {}: {} resolves to {}, which is in a network blocked by {}&quot;,</span>
+<span class="fc" id="L148">            uri, host, address.getHostAddress(), UrlFetchPolicy.BLOCKED_NETWORKS_KEY);</span>
+<span class="fc" id="L149">        throw new IOException(&quot;Refusing to fetch &quot; + uri + &quot;: the host resolves to a blocked address&quot;);</span>
+      }
+    }
+
+<span class="fc" id="L153">    return name -&gt; {</span>
+<span class="pc bpc" id="L154" title="1 of 2 branches missed.">      if (!host.equalsIgnoreCase(name)) {</span>
+<span class="nc" id="L155">        throw new UnknownHostException(&quot;Refusing to resolve &quot; + name + &quot; while fetching &quot; + uri);</span>
+      }
+<span class="fc" id="L157">      return addresses.clone();</span>
+    };
+  }
+
+  /**
+   * Whether the path of a URL means the same to every server, so that it can be compared as a string. This is not the
+   * case if it contains dot segments, empty segments, path parameters, backslashes or encoded characters which
+   * servers commonly decode before matching the path, such as an encoded slash or dot. A server may then match the
+   * path against something other than what has been compared, eg {@code /files/../admin-ng/users/users.json} against
+   * {@code /admin-ng/users/users.json}.
+   */
+  public static boolean hasPlainPath(URI uri) {
+<span class="fc" id="L169">    final String path = uri.getRawPath();</span>
+<span class="pc bpc" id="L170" title="1 of 4 branches missed.">    if (StringUtils.isEmpty(path) || !path.startsWith(&quot;/&quot;)) {</span>
+<span class="fc" id="L171">      return false;</span>
+    }
+<span class="fc bfc" id="L173" title="All 4 branches covered.">    if (StringUtils.containsAny(path, ';', '\\') || path.contains(&quot;//&quot;)) {</span>
+<span class="fc" id="L174">      return false;</span>
+    }
+<span class="fc" id="L176">    final String lower = path.toLowerCase(Locale.ROOT);</span>
+<span class="fc bfc" id="L177" title="All 8 branches covered.">    if (lower.contains(&quot;%2e&quot;) || lower.contains(&quot;%2f&quot;) || lower.contains(&quot;%5c&quot;) || lower.contains(&quot;%25&quot;)</span>
+<span class="fc bfc" id="L178" title="All 4 branches covered.">        || lower.contains(&quot;%3b&quot;) || lower.contains(&quot;%00&quot;)) {</span>
+<span class="fc" id="L179">      return false;</span>
+    }
+<span class="fc bfc" id="L181" title="All 2 branches covered.">    for (String segment : path.substring(1).split(&quot;/&quot;, -1)) {</span>
+<span class="fc bfc" id="L182" title="All 4 branches covered.">      if (&quot;.&quot;.equals(segment) || &quot;..&quot;.equals(segment)) {</span>
+<span class="fc" id="L183">        return false;</span>
+      }
+    }
+<span class="fc" id="L186">    return true;</span>
+  }
+
+  /**
+   * Return the URL a response redirects to, or {@code null} if it is not a redirect.
+   *
+   * @throws IOException
+   *           if the response is a redirect which must not be followed
+   */
+  public static URI getRedirectTarget(URI requested, HttpResponse response) throws IOException {
+<span class="nc" id="L196">    final int status = response.getStatusLine().getStatusCode();</span>
+    // 308 (permanent redirect) has no constant in this version of HttpStatus
+<span class="nc bnc" id="L198" title="All 10 branches missed.">    if (status != HttpStatus.SC_MOVED_PERMANENTLY &amp;&amp; status != HttpStatus.SC_MOVED_TEMPORARILY</span>
+        &amp;&amp; status != HttpStatus.SC_SEE_OTHER &amp;&amp; status != HttpStatus.SC_TEMPORARY_REDIRECT &amp;&amp; status != 308) {
+<span class="nc" id="L200">      return null;</span>
+    }
+
+<span class="nc" id="L203">    final Header location = response.getFirstHeader(&quot;Location&quot;);</span>
+<span class="nc bnc" id="L204" title="All 4 branches missed.">    if (location == null || StringUtils.isBlank(location.getValue())) {</span>
+<span class="nc" id="L205">      throw new IOException(requested + &quot; returns http &quot; + status + &quot; without a location to redirect to&quot;);</span>
+    }
+
+    final URI target;
+    try {
+<span class="nc" id="L210">      target = requested.resolve(StringUtils.trim(location.getValue()));</span>
+<span class="nc" id="L211">    } catch (IllegalArgumentException e) {</span>
+<span class="nc" id="L212">      throw new IOException(requested + &quot; redirects to an invalid location: &quot; + location.getValue(), e);</span>
+<span class="nc" id="L213">    }</span>
+
+<span class="nc bnc" id="L215" title="All 2 branches missed.">    final String scheme = target.getScheme() == null ? &quot;&quot; : target.getScheme().toLowerCase(Locale.ROOT);</span>
+<span class="nc bnc" id="L216" title="All 6 branches missed.">    if (target.isOpaque() || !(&quot;http&quot;.equals(scheme) || &quot;https&quot;.equals(scheme))) {</span>
+<span class="nc" id="L217">      throw new IOException(&quot;Refusing to follow redirect from &quot; + requested + &quot; to URI with scheme '&quot; + scheme + &quot;'&quot;);</span>
+    }
+<span class="nc" id="L219">    return target;</span>
+  }
+
+  /**
+   * Host and port of Opencast's own hosts, which are the nodes registered in the service registry, the servers of the
+   * organizations and the hosts the organizations serve their files from. These include the hosts the trusted HTTP
+   * client regards as Opencast. Compare them to {@link #getAuthority(HttpHost)}.
+   *
+   * &lt;p&gt;Hosts which could not be determined are left out, see {@link #addOpencastAuthorities} to learn about that.
+   *
+   * @param serviceRegistry
+   *          the service registry, may be {@code null}
+   * @param organizationDirectoryService
+   *          the organization directory, may be {@code null}
+   */
+  public static Set&lt;String&gt; getOpencastAuthorities(ServiceRegistry serviceRegistry,
+          OrganizationDirectoryService organizationDirectoryService) {
+<span class="fc" id="L236">    final Set&lt;String&gt; authorities = new HashSet&lt;&gt;();</span>
+<span class="fc" id="L237">    addOpencastAuthorities(authorities, serviceRegistry, organizationDirectoryService);</span>
+<span class="fc" id="L238">    return authorities;</span>
+  }
+
+  /**
+   * Add host and port of Opencast's own hosts to a set, see {@link #getOpencastAuthorities}.
+   *
+   * &lt;p&gt;The service registry and the organization directory are asked independently, so that one of them failing does
+   * not leave out the hosts the other one knows.
+   *
+   * @return whether all hosts could be determined. If not, those which could not are left out rather than exempting
+   *         hosts which could not be verified, and the caller should try again soon, see {@link OpencastHosts}.
+   */
+  public static boolean addOpencastAuthorities(Set&lt;String&gt; authorities, ServiceRegistry serviceRegistry,
+          OrganizationDirectoryService organizationDirectoryService) {
+<span class="fc" id="L252">    boolean complete = true;</span>
+<span class="fc bfc" id="L253" title="All 2 branches covered.">    if (serviceRegistry != null) {</span>
+      try {
+<span class="fc bfc" id="L255" title="All 2 branches covered.">        for (HostRegistration host : serviceRegistry.getHostRegistrations()) {</span>
+<span class="fc" id="L256">          authorities.add(getAuthority(host.getBaseUrl()));</span>
+<span class="fc" id="L257">        }</span>
+<span class="fc" id="L258">      } catch (Exception e) {</span>
+<span class="fc" id="L259">        logger.warn(&quot;Unable to determine the nodes of the Opencast cluster&quot;, e);</span>
+<span class="fc" id="L260">        complete = false;</span>
+<span class="fc" id="L261">      }</span>
+    }
+<span class="fc bfc" id="L263" title="All 2 branches covered.">    if (organizationDirectoryService != null) {</span>
+      try {
+<span class="fc bfc" id="L265" title="All 2 branches covered.">        for (Organization organization : organizationDirectoryService.getOrganizations()) {</span>
+<span class="fc bfc" id="L266" title="All 2 branches covered.">          for (Map.Entry&lt;String, Integer&gt; server : organization.getServers().entrySet()) {</span>
+            // The name of a server is a host name, which the default organization prefixes with a scheme
+<span class="pc bpc" id="L268" title="1 of 2 branches missed.">            final String name = StringUtils.contains(server.getKey(), &quot;://&quot;)</span>
+<span class="nc" id="L269">                ? StringUtils.substringAfter(server.getKey(), &quot;://&quot;)</span>
+<span class="fc" id="L270">                : server.getKey();</span>
+<span class="pc bpc" id="L271" title="1 of 2 branches missed.">            if (server.getValue() != null) {</span>
+<span class="fc" id="L272">              authorities.add(getAuthority(null, name, server.getValue()));</span>
+            }
+<span class="fc" id="L274">          }</span>
+<span class="fc" id="L275">        }</span>
+        // The hosts the organizations serve their files from, which may have been given a name of their own
+<span class="fc bfc" id="L277" title="All 2 branches covered.">        for (String url : getWorkingFileRepositoryUrls(organizationDirectoryService)) {</span>
+<span class="fc" id="L278">          authorities.add(getAuthority(url));</span>
+<span class="fc" id="L279">        }</span>
+<span class="fc bfc" id="L280" title="All 2 branches covered.">        for (String url : getAssetManagerUrls(organizationDirectoryService)) {</span>
+<span class="fc" id="L281">          authorities.add(getAuthority(url));</span>
+<span class="fc" id="L282">        }</span>
+<span class="fc" id="L283">      } catch (Exception e) {</span>
+<span class="fc" id="L284">        logger.warn(&quot;Unable to determine the hosts of the organizations&quot;, e);</span>
+<span class="fc" id="L285">        complete = false;</span>
+<span class="fc" id="L286">      }</span>
+    }
+    // What is left of something which is not a URL
+<span class="fc" id="L289">    authorities.remove(&quot;&quot;);</span>
+<span class="fc" id="L290">    return complete;</span>
+  }
+
+  /**
+   * The URLs the organizations have been configured to serve the working file repository from, without the path of
+   * the service. Organizations without a URL of their own use the one of the node, which is not part of the result.
+   *
+   * &lt;p&gt;These are the URLs of all organizations rather than the current one, so that the result may be remembered and
+   * used whatever the organization a request is made for.
+   */
+  public static Set&lt;String&gt; getWorkingFileRepositoryUrls(OrganizationDirectoryService organizationDirectoryService) {
+<span class="fc" id="L301">    final Set&lt;String&gt; urls = new HashSet&lt;&gt;();</span>
+<span class="fc bfc" id="L302" title="All 2 branches covered.">    for (Organization organization : getOrganizations(organizationDirectoryService)) {</span>
+<span class="fc" id="L303">      addUrl(urls, organization, OpencastConstants.WFR_URL_ORG_PROPERTY);</span>
+<span class="fc" id="L304">    }</span>
+<span class="fc" id="L305">    return urls;</span>
+  }
+
+  /**
+   * The URLs the organizations have been configured to serve the files of the asset manager from, without the path of
+   * the service. This is the URL of the asset manager of an organization or else the one of its admin interface, as
+   * that is what the location of a file of the asset manager is built from. Organizations with neither use the URL of
+   * the node, which is not part of the result.
+   *
+   * &lt;p&gt;These are the URLs of all organizations rather than the current one, so that the result may be remembered and
+   * used whatever the organization a request is made for.
+   */
+  public static Set&lt;String&gt; getAssetManagerUrls(OrganizationDirectoryService organizationDirectoryService) {
+<span class="fc" id="L318">    final Set&lt;String&gt; urls = new HashSet&lt;&gt;();</span>
+<span class="fc bfc" id="L319" title="All 2 branches covered.">    for (Organization organization : getOrganizations(organizationDirectoryService)) {</span>
+<span class="fc bfc" id="L320" title="All 2 branches covered.">      if (!addUrl(urls, organization, OpencastConstants.ASSET_MANAGER_URL_ORG_PROPERTY)) {</span>
+<span class="fc" id="L321">        addUrl(urls, organization, OpencastConstants.ADMIN_URL_ORG_PROPERTY);</span>
+      }
+<span class="fc" id="L323">    }</span>
+<span class="fc" id="L324">    return urls;</span>
+  }
+
+  private static List&lt;Organization&gt; getOrganizations(OrganizationDirectoryService organizationDirectoryService) {
+<span class="fc bfc" id="L328" title="All 2 branches covered.">    if (organizationDirectoryService == null) {</span>
+<span class="fc" id="L329">      return Collections.emptyList();</span>
+    }
+<span class="fc" id="L331">    final List&lt;Organization&gt; organizations = organizationDirectoryService.getOrganizations();</span>
+<span class="pc bpc" id="L332" title="1 of 2 branches missed.">    return organizations == null ? Collections.emptyList() : organizations;</span>
+  }
+
+  /** Add the URL an organization has been given by a property, if any. */
+  private static boolean addUrl(Set&lt;String&gt; urls, Organization organization, String property) {
+<span class="fc" id="L337">    final Map&lt;String, String&gt; properties = organization.getProperties();</span>
+<span class="fc bfc" id="L338" title="All 2 branches covered.">    final String url = properties == null ? null : StringUtils.trimToNull(properties.get(property));</span>
+<span class="fc bfc" id="L339" title="All 2 branches covered.">    if (url == null) {</span>
+<span class="fc" id="L340">      return false;</span>
+    }
+<span class="fc" id="L342">    urls.add(url);</span>
+<span class="fc" id="L343">    return true;</span>
+  }
+
+  /** Host and port of the target of a request. */
+  public static String getAuthority(HttpHost target) {
+<span class="fc" id="L348">    return getAuthority(target.getSchemeName(), target.getHostName(), target.getPort());</span>
+  }
+
+  /**
+   * Host and port of a URL, which may also be given as a host name or as host and port without a scheme. Returns the
+   * empty string if this is not a URL.
+   */
+  public static String getAuthority(String url) {
+<span class="fc bfc" id="L356" title="All 2 branches covered.">    if (StringUtils.isBlank(url)) {</span>
+<span class="fc" id="L357">      return &quot;&quot;;</span>
+    }
+<span class="fc bfc" id="L359" title="All 2 branches covered.">    final String withScheme = StringUtils.contains(url, &quot;://&quot;) ? url : &quot;http://&quot; + StringUtils.trim(url);</span>
+    try {
+<span class="fc" id="L361">      final HttpHost host = URIUtils.extractHost(new URI(withScheme));</span>
+<span class="pc bpc" id="L362" title="1 of 2 branches missed.">      return host == null ? &quot;&quot; : getAuthority(host);</span>
+<span class="fc" id="L363">    } catch (URISyntaxException e) {</span>
+<span class="fc" id="L364">      logger.debug(&quot;{} is not a valid URL&quot;, url, e);</span>
+<span class="fc" id="L365">      return &quot;&quot;;</span>
+    }
+  }
+
+  /** Host and port of a URL, with the port of the scheme filled in if the URL does not name one. */
+  private static String getAuthority(String scheme, String host, int port) {
+<span class="fc" id="L371">    int effectivePort = port;</span>
+<span class="fc bfc" id="L372" title="All 2 branches covered.">    if (effectivePort &lt; 0) {</span>
+<span class="fc bfc" id="L373" title="All 2 branches covered.">      effectivePort = &quot;https&quot;.equalsIgnoreCase(scheme) ? 443 : 80;</span>
+    }
+<span class="fc" id="L375">    return StringUtils.lowerCase(StringUtils.trimToEmpty(host), Locale.ROOT) + &quot;:&quot; + effectivePort;</span>
+  }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.15.202606040825</span></div></body></html>
